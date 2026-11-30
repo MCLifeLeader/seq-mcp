@@ -1,8 +1,11 @@
 # syntax=docker/dockerfile:1
 
-ARG NPM_VERSION=12.2.0
+ARG NPM_VERSION=12.2.3
 
-FROM node:24.21.0-alpine3.24@sha256:ebfe2f90462722a7a4de65e91990e97fe0d401c70e0e762c5b53302f905ec1c1 AS build
+FROM node:26.13.1-alpine3.24@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS base
+RUN apk upgrade --no-cache
+
+FROM base AS build
 WORKDIR /app
 ARG NPM_VERSION
 
@@ -14,7 +17,7 @@ COPY tsconfig.json ./
 COPY src ./src
 RUN npm run build
 
-FROM node:24.21.0-alpine3.24@sha256:ebfe2f90462722a7a4de65e91990e97fe0d401c70e0e762c5b53302f905ec1c1 AS runtime
+FROM base AS runtime
 WORKDIR /app
 ARG NPM_VERSION
 

@@ -22,8 +22,17 @@ type LiveLink = { source: string; name: string; route: string };
 
 const MAX_DISCOVERED_LINKS = 1_000;
 
-function normalizeRoute(route: string): string {
-    return route.replace(/^\/+/, "").replace(/\{\?[^}]+\}/g, "");
+function normalizeRoute(route: string, apiBase: URL): string {
+    const routePath = route.replace(/\{\?[^}]+\}/g, "");
+    const absoluteUrl = URL.parse(routePath);
+    const pathname =
+        absoluteUrl?.origin === apiBase.origin
+            ? absoluteUrl.pathname
+            : routePath;
+    if (pathname.startsWith(`${apiBase.pathname}/`)) {
+        return `api${pathname.slice(apiBase.pathname.length)}`;
+    }
+    return pathname.replace(/^\/+/, "");
 }
 
 function hasPathParameters(path: string): boolean {
@@ -48,6 +57,7 @@ function isSafeProbeRoute(entry: SeqRouteCatalogEntry): boolean {
 }
 
 async function discoverLiveLinks(client: SeqClient): Promise<LiveLink[]> {
+    const apiBase = new URL(client.getApiBaseUrl());
     const root = (await client.request({ method: "GET", path: "" })) as {
         Links?: Record<string, string>;
     };
@@ -59,17 +69,26 @@ async function discoverLiveLinks(client: SeqClient): Promise<LiveLink[]> {
             break;
         }
 
-        links.push({ source: "api", name, route: normalizeRoute(route) });
+        if (typeof route !== "string") {
+            continue;
+        }
+
+        links.push({
+            source: "api",
+            name,
+            route: normalizeRoute(route, apiBase),
+        });
 
         if (!route.endsWith("/resources")) {
             continue;
         }
 
         try {
-            const resourceDoc = (await client.request({
-                method: "GET",
-                path: route,
-            })) as { Links?: Record<string, string> };
+            const resourceDoc = (await client.requestDiscoveredResource(
+                route,
+            )) as {
+                Links?: Record<string, string>;
+            };
 
             for (const [resourceName, resourceRoute] of Object.entries(
                 resourceDoc.Links ?? {},
@@ -77,11 +96,14 @@ async function discoverLiveLinks(client: SeqClient): Promise<LiveLink[]> {
                 if (links.length >= MAX_DISCOVERED_LINKS) {
                     break;
                 }
+                if (typeof resourceRoute !== "string") {
+                    continue;
+                }
 
                 links.push({
-                    source: normalizeRoute(route),
+                    source: normalizeRoute(route, apiBase),
                     name: resourceName,
-                    route: normalizeRoute(resourceRoute),
+                    route: normalizeRoute(resourceRoute, apiBase),
                 });
             }
         } catch (error: unknown) {

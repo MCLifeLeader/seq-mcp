@@ -2,12 +2,18 @@
   {
     "name": "seq_server_ttl",
     "description": "Report idleTimeoutMs and remainingMs until automatic shutdown. This query does not reset the idle timer.",
-    "inputSchema": { "type": "object", "properties": {} }
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
   },
   {
     "name": "seq_server_keep_alive",
     "description": "Reset the server idle timer to the configured timeout and report idleTimeoutMs and remainingMs. Does not contact Seq.",
-    "inputSchema": { "type": "object", "properties": {} }
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
   },
   {
     "name": "seq_agent_guide",
@@ -19,7 +25,7 @@
   },
   {
     "name": "seq_connection_test",
-    "description": "Validate Seq connectivity, authentication, resolved API base URL, and host-root health endpoint.",
+    "description": "Check Seq reachability, health, and whether Seq authentication verifies the API key has diagnostics read access.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -55,11 +61,15 @@
       "properties": {
         "filter": {
           "type": "string",
-          "description": "Seq filter expression, for example @Level = 'Error' or RequestPath like '/api%'. Common @Level aliases are expanded."
+          "description": "Seq filter expression, for example @Level = 'Error' or RequestPath like '/api%'. Common @Level aliases are expanded.",
+          "minLength": 1,
+          "maxLength": 2048
         },
         "signal": {
           "type": "string",
-          "description": "Optional Seq signal id/name to scope the event search."
+          "description": "Optional Seq signal id/name to scope the event search.",
+          "minLength": 1,
+          "maxLength": 2048
         },
         "count": {
           "type": "integer",
@@ -70,11 +80,11 @@
         },
         "fromDateUtc": {
           "type": "string",
-          "description": "Inclusive UTC start time, for example 2026-05-11T00:00:00Z."
+          "description": "Inclusive ISO 8601 UTC start time. The default window is one hour and the maximum is seven days."
         },
         "toDateUtc": {
           "type": "string",
-          "description": "Exclusive UTC end time, for example 2026-05-11T01:00:00Z."
+          "description": "Exclusive ISO 8601 UTC end time. Omit both bounds to search the last hour."
         },
         "render": {
           "type": "boolean",
@@ -92,7 +102,9 @@
       "properties": {
         "id": {
           "type": "string",
-          "description": "Seq event id."
+          "description": "Seq event id.",
+          "minLength": 1,
+          "maxLength": 2048
         },
         "render": {
           "type": "boolean",
@@ -111,31 +123,35 @@
       "properties": {
         "q": {
           "type": "string",
-          "description": "Seq q query, for example select count(*) as Count from stream. Keep it scoped with time range/count when possible."
+          "description": "Seq q query, up to 2,048 characters, for example select count(*) as Count from stream.",
+          "minLength": 1,
+          "maxLength": 2048
         },
         "signalId": {
           "type": "string",
-          "description": "Optional signal id to scope the query."
+          "description": "Optional signal id to scope the query.",
+          "minLength": 1,
+          "maxLength": 2048
         },
         "fromDateUtc": {
           "type": "string",
-          "description": "Inclusive UTC start time, for example 2026-05-11T00:00:00Z."
+          "description": "Inclusive ISO 8601 UTC start time. The default window is one hour and the maximum is seven days."
         },
         "toDateUtc": {
           "type": "string",
-          "description": "Exclusive UTC end time, for example 2026-05-11T01:00:00Z."
+          "description": "Exclusive ISO 8601 UTC end time. Omit both bounds to query the last hour."
         },
         "count": {
           "type": "integer",
           "minimum": 1,
           "maximum": 500,
           "default": 100,
-          "description": "Maximum rows/events to return, from 1 to 500. Default 100."
+          "description": "Maximum SQL rows returned to the client across all time slices and series, from 1 to 500. Default 100."
         },
         "usePost": {
           "type": "boolean",
           "default": false,
-          "description": "Use POST for long q queries; GET is the default."
+          "description": "Use POST instead of GET. Both send q as a query parameter."
         }
       },
       "required": ["q"]
@@ -157,7 +173,9 @@
       "properties": {
         "id": {
           "type": "string",
-          "description": "Seq signal id."
+          "description": "Seq signal id.",
+          "minLength": 1,
+          "maxLength": 2048
         }
       },
       "required": ["id"]
@@ -181,24 +199,28 @@
   },
   {
     "name": "seq_starter_events_stream",
-    "description": "Poll the bounded Seq events stream endpoint for recent/new events with optional filter and signal scope.",
+    "description": "Collect up to 100 new Seq events over WebSocket with optional filter and signal scope.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "filter": {
           "type": "string",
-          "description": "Optional Seq filter expression for streamed events."
+          "description": "Optional Seq filter expression for streamed events.",
+          "minLength": 1,
+          "maxLength": 2048
         },
         "signal": {
           "type": "string",
-          "description": "Optional Seq signal id/name to scope streamed events."
+          "description": "Optional Seq signal id/name to scope streamed events.",
+          "minLength": 1,
+          "maxLength": 2048
         },
         "wait": {
           "type": "integer",
           "minimum": 0,
           "maximum": 30,
           "default": 5,
-          "description": "Long-poll wait seconds, from 0 to 30. Default 5."
+          "description": "Seconds to collect events after connecting, from 0 to 30. Zero only checks the connection. Default 5."
         },
         "render": {
           "type": "boolean",
@@ -210,7 +232,7 @@
   },
   {
     "name": "seq_api_catalog",
-    "description": "Search the built-in official Seq route catalog by method, permission, or text before making advanced API calls.",
+    "description": "Search the official Seq route catalog by method, permission, or text. Use nextOffset to request another page.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -231,6 +253,20 @@
           "type": "boolean",
           "default": false,
           "description": "When true, include notes from the route catalog."
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "default": 0,
+          "description": "Start position in the filtered catalog. Use nextOffset from the previous page."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50,
+          "default": 25,
+          "description": "Maximum entries per page, from 1 to 50. Default 25."
         }
       }
     }
@@ -250,7 +286,7 @@
   },
   {
     "name": "seq_api_request",
-    "description": "Execute an advanced Seq API request against an official cataloged route template. Use seq_api_catalog first to choose method/path.",
+    "description": "Execute an advanced Seq API request against an official cataloged route template. Use seq_api_catalog to find enabled routes.",
     "inputSchema": {
       "type": "object",
       "properties": {

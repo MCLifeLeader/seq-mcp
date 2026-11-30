@@ -53,7 +53,7 @@
     },
     // Node.js with npm, yarn, and pnpm for React/frontend development
     "ghcr.io/devcontainers/features/node:1": {
-      "version": "lts",
+      "version": "26.13.1",
       "nodeGypDependencies": true,
       "nvmVersion": "latest"
     },

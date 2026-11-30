@@ -35,6 +35,10 @@ config:
                 seq_url:
                     type: string
                     description: Seq base URL (recommended) or API URL (for example https://seq.example.com).
+                allow_mutations:
+                    type: boolean
+                    default: false
+                    description: Enable cataloged operations that can change Seq state.
             required:
                 - seq_url
     description: Configure connection settings for the target Seq instance. Agents should begin with seq_agent_guide, seq_connection_test, and seq_starter_overview before using advanced API routes.
@@ -46,6 +50,9 @@ config:
           description: URL for the target Seq server root (recommended) or /api endpoint.
           example: https://seq.example.com
           value: "{{seq-otlp.seq_url}}"
+        - name: SEQ_ALLOW_MUTATIONS
+          description: Enable cataloged operations that can change Seq state.
+          value: "{{seq-otlp.allow_mutations}}"
     secrets:
         - name: seq-otlp.seq_api_key
           env: SEQ_API_KEY

@@ -9,5 +9,9 @@ services:
         tty: false
         environment:
             MCP_IDLE_TIMEOUT_MS: ${MCP_IDLE_TIMEOUT_MS:-900000}
+            SEQ_TIMEOUT_MS: ${SEQ_TIMEOUT_MS:-30000}
+            SEQ_MAX_REQUEST_BYTES: ${SEQ_MAX_REQUEST_BYTES:-262144}
+            SEQ_MAX_RESPONSE_BYTES: ${SEQ_MAX_RESPONSE_BYTES:-1048576}
+            SEQ_ALLOW_MUTATIONS: ${SEQ_ALLOW_MUTATIONS:-false}
             SEQ_URL: ${SEQ_URL:?SEQ_URL is required}
             SEQ_API_KEY: ${SEQ_API_KEY:?SEQ_API_KEY is required}

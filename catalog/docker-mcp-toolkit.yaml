@@ -13,6 +13,8 @@ env:
       value: "{{seq-otlp.url}}"
     - name: MCP_IDLE_TIMEOUT_MS
       value: "{{seq-otlp.idle_timeout_ms}}"
+    - name: SEQ_ALLOW_MUTATIONS
+      value: "{{seq-otlp.allow_mutations}}"
 config:
     - description: Configure the connection to Seq.
       name: seq-otlp
@@ -24,6 +26,10 @@ config:
               default: 900000
               minimum: 1
               maximum: 2147483647
+          allow_mutations:
+              type: boolean
+              default: false
+              description: Enable cataloged operations that can change Seq state.
       required:
           - url
       type: object
@@ -38,7 +44,7 @@ tools:
       description: Return concise guidance that tells AI agents how to choose Seq MCP tools, recommended workflows, example calls, and safety limits.
       arguments: []
     - name: seq_connection_test
-      description: Validate Seq connectivity, authentication, resolved API base URL, and host-root health endpoint.
+      description: Check Seq reachability, health, and whether Seq authentication verifies the API key has diagnostics read access.
       arguments:
           - name: includeApiInfo
             type: boolean
@@ -67,11 +73,11 @@ tools:
             optional: true
           - name: fromDateUtc
             type: string
-            desc: "Inclusive UTC start time, for example 2026-05-11T00:00:00Z."
+            desc: Inclusive ISO 8601 UTC start time. The default window is one hour and the maximum is seven days.
             optional: true
           - name: toDateUtc
             type: string
-            desc: "Exclusive UTC end time, for example 2026-05-11T01:00:00Z."
+            desc: Exclusive ISO 8601 UTC end time. Omit both bounds to search the last hour.
             optional: true
           - name: render
             type: boolean
@@ -92,26 +98,26 @@ tools:
       arguments:
           - name: q
             type: string
-            desc: "Seq q query, for example select count(*) as Count from stream. Keep it scoped with time range/count when possible."
+            desc: "Seq q query, up to 2,048 characters, for example select count(*) as Count from stream."
           - name: signalId
             type: string
             desc: Optional signal id to scope the query.
             optional: true
           - name: fromDateUtc
             type: string
-            desc: "Inclusive UTC start time, for example 2026-05-11T00:00:00Z."
+            desc: Inclusive ISO 8601 UTC start time. The default window is one hour and the maximum is seven days.
             optional: true
           - name: toDateUtc
             type: string
-            desc: "Exclusive UTC end time, for example 2026-05-11T01:00:00Z."
+            desc: Exclusive ISO 8601 UTC end time. Omit both bounds to query the last hour.
             optional: true
           - name: count
             type: integer
-            desc: Maximum rows/events to return, from 1 to 500. Default 100.
+            desc: Maximum SQL rows returned to the client across all time slices and series, from 1 to 500. Default 100.
             optional: true
           - name: usePost
             type: boolean
-            desc: "Use POST for long q queries; GET is the default."
+            desc: Use POST instead of GET. Both send q as a query parameter.
             optional: true
     - name: seq_starter_signals_list
       description: List shared and personal Seq signals visible to the configured API key.
@@ -129,7 +135,7 @@ tools:
       description: List shared and personal Seq alerts visible to the configured API key.
       arguments: []
     - name: seq_starter_events_stream
-      description: Poll the bounded Seq events stream endpoint for recent/new events with optional filter and signal scope.
+      description: Collect up to 100 new Seq events over WebSocket with optional filter and signal scope.
       arguments:
           - name: filter
             type: string
@@ -141,14 +147,14 @@ tools:
             optional: true
           - name: wait
             type: integer
-            desc: Long-poll wait seconds, from 0 to 30. Default 5.
+            desc: Seconds to collect events after connecting, from 0 to 30. Zero only checks the connection. Default 5.
             optional: true
           - name: render
             type: boolean
             desc: When true, ask Seq to include rendered event messages.
             optional: true
     - name: seq_api_catalog
-      description: Search the built-in official Seq route catalog by method, permission, or text before making advanced API calls.
+      description: Search the official Seq route catalog by method, permission, or text. Use nextOffset to request another page.
       arguments:
           - name: method
             type: string
@@ -166,6 +172,14 @@ tools:
             type: boolean
             desc: When true, include notes from the route catalog.
             optional: true
+          - name: offset
+            type: integer
+            desc: Start position in the filtered catalog. Use nextOffset from the previous page.
+            optional: true
+          - name: limit
+            type: integer
+            desc: Maximum entries per page, from 1 to 50. Default 25.
+            optional: true
     - name: seq_api_live_links
       description: Discover route links advertised by the connected Seq instance, useful for comparing live routes with the static catalog.
       arguments:
@@ -174,7 +188,7 @@ tools:
             desc: Optional case-insensitive source route filter, for example api/events/resources.
             optional: true
     - name: seq_api_request
-      description: Execute an advanced Seq API request against an official cataloged route template. Use seq_api_catalog first to choose method/path.
+      description: Execute an advanced Seq API request against an official cataloged route template. Use seq_api_catalog to find enabled routes.
       arguments:
           - name: method
             type: string

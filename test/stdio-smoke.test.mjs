@@ -7,6 +7,7 @@ import { spawn } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js";
+import { WebSocketServer } from "ws";
 
 function waitForEvent(emitter, event, timeoutMessage, timeoutMs = 5_000) {
     return new Promise((resolve, reject) => {
@@ -141,6 +142,7 @@ test(
 
 async function startFakeSeqServer() {
     const requests = [];
+    const fixtureDeletedAlerts = new Set();
 
     function hasOwnershipScope(url) {
         return (
@@ -165,10 +167,19 @@ async function startFakeSeqServer() {
             path: url.pathname,
             search: url.search,
             headers: request.headers,
+            host: request.headers.host,
             body: body.toString("utf8"),
         });
 
-        if (request.headers["x-seq-apikey"] !== "test-api-key") {
+        const isPublicProbe =
+            url.pathname === "/health" ||
+            url.pathname === "/api" ||
+            url.pathname === "/api/" ||
+            url.pathname === "/api/settings/setting-isauthenticationenabled";
+        if (
+            !isPublicProbe &&
+            request.headers["x-seq-apikey"] !== "test-api-key"
+        ) {
             response.writeHead(401, { "Content-Type": "application/json" });
             response.end(JSON.stringify({ error: "unauthorized" }));
             return;
@@ -222,6 +233,30 @@ async function startFakeSeqServer() {
             return;
         }
 
+        if (url.pathname === "/api/settings/setting-isauthenticationenabled") {
+            response.writeHead(200, { "Content-Type": "application/json" });
+            response.end(
+                JSON.stringify({
+                    Name: "IsAuthenticationEnabled",
+                    Value: true,
+                }),
+            );
+            return;
+        }
+
+        if (
+            url.pathname.startsWith("/api/alerts/") &&
+            request.method === "DELETE"
+        ) {
+            const id = decodeURIComponent(
+                url.pathname.slice("/api/alerts/".length),
+            );
+            fixtureDeletedAlerts.add(id);
+            response.writeHead(200, { "Content-Type": "application/json" });
+            response.end(JSON.stringify({ deletedFixtureAlert: id }));
+            return;
+        }
+
         if (
             [
                 "/api/signals",
@@ -265,6 +300,26 @@ async function startFakeSeqServer() {
             return;
         }
 
+        if (url.pathname === "/api/apps/resources") {
+            response.writeHead(200, { "Content-Type": "application/json" });
+            response.end(
+                JSON.stringify({
+                    Links: { AppById: "api/apps/{id}" },
+                }),
+            );
+            return;
+        }
+
+        if (url.pathname === "/api/settings/resources") {
+            response.writeHead(200, { "Content-Type": "application/json" });
+            response.end(
+                JSON.stringify({
+                    Links: { SettingById: "api/settings/{id}" },
+                }),
+            );
+            return;
+        }
+
         if (url.pathname === "/api/events") {
             response.writeHead(200, { "Content-Type": "application/json" });
             response.end(
@@ -277,17 +332,22 @@ async function startFakeSeqServer() {
         }
 
         if (url.pathname === "/api/data" && request.method === "POST") {
+            const query = Object.fromEntries(url.searchParams.entries());
+            const responseBody = {
+                accepted: true,
+                query,
+                body:
+                    body.length > 0 ? JSON.parse(body.toString("utf8")) : null,
+                ...(query.q?.includes("count(*)")
+                    ? {
+                          Rows: Array.from({ length: 11 }, (_, index) => ({
+                              Count: index,
+                          })),
+                      }
+                    : {}),
+            };
             response.writeHead(200, { "Content-Type": "application/json" });
-            response.end(
-                JSON.stringify({
-                    accepted: true,
-                    query: Object.fromEntries(url.searchParams.entries()),
-                    body:
-                        body.length > 0
-                            ? JSON.parse(body.toString("utf8"))
-                            : null,
-                }),
-            );
+            response.end(JSON.stringify(responseBody));
             return;
         }
 
@@ -340,6 +400,7 @@ async function startFakeSeqServer() {
     return {
         baseUrl: `http://127.0.0.1:${address.port}`,
         requests,
+        fixtureDeletedAlerts,
         async close() {
             server.close();
             await once(server, "close");
@@ -351,6 +412,7 @@ async function withClient(env, run) {
     const mergedEnv = {
         ...process.env,
         MCP_IDLE_TIMEOUT_MS: "900000",
+        SEQ_ALLOW_MUTATIONS: "false",
         ...env,
     };
 
@@ -414,8 +476,168 @@ test("stdio MCP server initializes and answers seq_connection_test", async () =>
                     status: "healthy",
                     description: "Fake Seq health endpoint",
                 });
+                assert.equal(payload.reachable, true);
+                assert.deepEqual(payload.authentication, {
+                    endpoint: "api/diagnostics/status",
+                    status: "verified",
+                    enabled: true,
+                    readAccess: "allowed",
+                });
                 assert.equal(payload.api.Product, "Seq");
                 assert.equal(getStderr(), "");
+            },
+        );
+    } finally {
+        await fakeSeq.close();
+    }
+});
+
+test("seq_connection_test separates reachability from rejected authentication", async () => {
+    const fakeSeq = await startFakeSeqServer();
+
+    try {
+        await withClient(
+            {
+                SEQ_URL: fakeSeq.baseUrl,
+                SEQ_API_KEY: "bad-test-api-key",
+            },
+            async (client) => {
+                const result = await client.callTool({
+                    name: "seq_connection_test",
+                    arguments: { includeApiInfo: true },
+                });
+
+                assert.equal(result.isError, true);
+                const payload = JSON.parse(result.content[0].text);
+                assert.equal(payload.reachable, true);
+                assert.deepEqual(payload.health, {
+                    status: "healthy",
+                    description: "Fake Seq health endpoint",
+                });
+                assert.deepEqual(payload.api.Links, {
+                    EventsResources: "api/events/resources",
+                    AppsResources: "api/apps/resources",
+                    SettingsResources: "api/settings/resources",
+                });
+                assert.equal(
+                    payload.authentication.endpoint,
+                    "api/diagnostics/status",
+                );
+                assert.equal(payload.authentication.status, "rejected");
+                assert.equal(payload.authentication.httpStatus, 401);
+                assert.equal(payload.authentication.readAccess, "denied");
+                assert.match(
+                    payload.authentication.remediation.join(" "),
+                    /SEQ_API_KEY/,
+                );
+                assert(
+                    fakeSeq.requests.some(
+                        (request) =>
+                            request.path === "/api/diagnostics/status" &&
+                            request.headers["x-seq-apikey"] ===
+                                "bad-test-api-key",
+                    ),
+                );
+            },
+        );
+    } finally {
+        await fakeSeq.close();
+    }
+});
+
+test("seq_api_catalog paginates stable JSON entries with defaults and limits", async () => {
+    const fakeSeq = await startFakeSeqServer();
+
+    try {
+        await withClient(
+            {
+                SEQ_URL: fakeSeq.baseUrl,
+                SEQ_API_KEY: "test-api-key",
+            },
+            async (client) => {
+                const firstResult = await client.callTool({
+                    name: "seq_api_catalog",
+                    arguments: {},
+                });
+                assert.equal(firstResult.isError, undefined);
+                const first = JSON.parse(firstResult.content[0].text);
+                assert.equal(first.entries.length, 25);
+                assert(first.total > first.entries.length);
+                assert.equal(first.nextOffset, 25);
+                assert(
+                    first.entries.every(
+                        (entry) => typeof entry.enabled === "boolean",
+                    ),
+                );
+
+                const secondResult = await client.callTool({
+                    name: "seq_api_catalog",
+                    arguments: { offset: first.nextOffset },
+                });
+                assert.equal(secondResult.isError, undefined);
+                const second = JSON.parse(secondResult.content[0].text);
+                assert.equal(second.total, first.total);
+                assert(second.entries.length > 0);
+                assert.notDeepEqual(second.entries[0], first.entries[0]);
+
+                const maxPageResult = await client.callTool({
+                    name: "seq_api_catalog",
+                    arguments: { limit: 50 },
+                });
+                assert.equal(maxPageResult.isError, undefined);
+                const maxPage = JSON.parse(maxPageResult.content[0].text);
+                assert(maxPage.entries.length <= 50);
+                assert.equal(maxPage.total, first.total);
+
+                const invalidLimit = await client.callTool({
+                    name: "seq_api_catalog",
+                    arguments: { limit: 51 },
+                });
+                assert.equal(invalidLimit.isError, true);
+            },
+        );
+    } finally {
+        await fakeSeq.close();
+    }
+});
+
+test("seq_api_live_links follows relative resource links on the configured Seq host", async () => {
+    const fakeSeq = await startFakeSeqServer();
+
+    try {
+        await withClient(
+            {
+                SEQ_URL: fakeSeq.baseUrl,
+                SEQ_API_KEY: "test-api-key",
+            },
+            async (client) => {
+                const result = await client.callTool({
+                    name: "seq_api_live_links",
+                    arguments: {},
+                });
+
+                assert.equal(result.isError, undefined);
+                const payload = JSON.parse(result.content[0].text);
+                assert(payload.links.some((link) => link.name === "AppById"));
+                assert(
+                    payload.links.some((link) => link.name === "SettingById"),
+                );
+                assert(
+                    fakeSeq.requests.some(
+                        (request) => request.path === "/api/apps/resources",
+                    ),
+                );
+                assert(
+                    fakeSeq.requests.some(
+                        (request) => request.path === "/api/settings/resources",
+                    ),
+                );
+                const expectedHost = new URL(fakeSeq.baseUrl).host;
+                assert(
+                    fakeSeq.requests.every(
+                        (request) => request.host === expectedHost,
+                    ),
+                );
             },
         );
     } finally {
@@ -448,7 +670,7 @@ test("stdio MCP server advertises agent-friendly tool descriptions", async () =>
                 );
                 assert.match(
                     byName.get("seq_api_request")?.description ?? "",
-                    /seq_api_catalog first/i,
+                    /seq_api_catalog to find enabled routes/i,
                 );
                 assert.match(
                     byName.get("seq_get_api_events")?.description ?? "",
@@ -505,8 +727,10 @@ test("seq_agent_guide returns process guidance and examples", async () => {
                 const payload = JSON.parse(result.content[0].text);
                 assert.match(payload.purpose, /Datalust Seq/i);
                 assert(
-                    payload.recommendedProcess.includes(
-                        "Use seq_api_catalog to find an official route template before seq_api_request.",
+                    payload.recommendedProcess.some((step) =>
+                        /Use seq_api_catalog to find an enabled route template before seq_api_request/.test(
+                            step,
+                        ),
                     ),
                 );
                 assert(
@@ -810,6 +1034,94 @@ test("seq_api_request only allows official catalog routes", async () => {
     }
 });
 
+test("mutating Seq routes require opt-in while read-only POST data stays available", async () => {
+    const fakeSeq = await startFakeSeqServer();
+
+    try {
+        await withClient(
+            {
+                SEQ_URL: fakeSeq.baseUrl,
+                SEQ_API_KEY: "test-api-key",
+                SEQ_ALLOW_MUTATIONS: "false",
+            },
+            async (client) => {
+                const tools = await client.listTools();
+                assert(
+                    !tools.tools.some(
+                        (tool) => tool.name === "seq_delete_api_alerts_by_id",
+                    ),
+                );
+
+                const blockedDelete = await client.callTool({
+                    name: "seq_api_request",
+                    arguments: {
+                        method: "DELETE",
+                        path: "api/alerts/{id}",
+                        pathParams: { id: "fixture-only" },
+                    },
+                });
+                assert.equal(blockedDelete.isError, true);
+                assert.match(
+                    JSON.parse(blockedDelete.content[0].text).detail,
+                    /requires SEQ_ALLOW_MUTATIONS=true/,
+                );
+                assert.equal(fakeSeq.fixtureDeletedAlerts.size, 0);
+                assert(
+                    !fakeSeq.requests.some(
+                        (request) =>
+                            request.path === "/api/alerts/fixture-only",
+                    ),
+                );
+
+                const readOnlyPost = await client.callTool({
+                    name: "seq_api_request",
+                    arguments: {
+                        method: "POST",
+                        path: "api/data",
+                        body: { q: "select count(*) from stream" },
+                    },
+                });
+                assert.equal(readOnlyPost.isError, undefined);
+                assert.equal(fakeSeq.requests.at(-1)?.path, "/api/data");
+            },
+        );
+
+        await withClient(
+            {
+                SEQ_URL: fakeSeq.baseUrl,
+                SEQ_API_KEY: "test-api-key",
+                SEQ_ALLOW_MUTATIONS: "true",
+            },
+            async (client) => {
+                const tools = await client.listTools();
+                assert(
+                    tools.tools.some(
+                        (tool) => tool.name === "seq_delete_api_alerts_by",
+                    ),
+                );
+
+                const result = await client.callTool({
+                    name: "seq_delete_api_alerts_by",
+                    arguments: {
+                        pathParams: { id: "fixture-only" },
+                    },
+                });
+                assert.equal(result.isError, undefined);
+                assert.equal(
+                    fakeSeq.fixtureDeletedAlerts.has("fixture-only"),
+                    true,
+                );
+                assert.equal(
+                    fakeSeq.requests.at(-1)?.path,
+                    "/api/alerts/fixture-only",
+                );
+            },
+        );
+    } finally {
+        await fakeSeq.close();
+    }
+});
+
 test("seq_starter_events_search expands common warning level aliases", async () => {
     const fakeSeq = await startFakeSeqServer();
 
@@ -835,6 +1147,55 @@ test("seq_starter_events_search expands common warning level aliases", async () 
                     "(@Level = 'Warning' or @Level = 'WARN' or @Level = 'Warn' or @Level = 'warn' or @Level = 'WRN' or @Level = 'wrn')",
                 );
                 assert.equal(fakeSeq.requests.at(-1)?.path, "/api/events");
+            },
+        );
+    } finally {
+        await fakeSeq.close();
+    }
+});
+
+test("event search applies a one-hour default window and rejects invalid ranges", async () => {
+    const fakeSeq = await startFakeSeqServer();
+
+    try {
+        await withClient(
+            {
+                SEQ_URL: fakeSeq.baseUrl,
+                SEQ_API_KEY: "test-api-key",
+            },
+            async (client) => {
+                const beforeCall = Date.now();
+                const result = await client.callTool({
+                    name: "seq_starter_events_search",
+                    arguments: {},
+                });
+                const afterCall = Date.now();
+
+                assert.equal(result.isError, undefined);
+                const payload = JSON.parse(result.content[0].text);
+                const query = payload.query;
+                assert(query.fromDateUtc);
+                assert(query.toDateUtc);
+                const from = Date.parse(query.fromDateUtc);
+                const to = Date.parse(query.toDateUtc);
+                assert.equal(to - from, 60 * 60 * 1000);
+                assert(to >= beforeCall - 1_000 && to <= afterCall + 1_000);
+                assert.equal(fakeSeq.requests.at(-1)?.path, "/api/events");
+
+                const requestCount = fakeSeq.requests.length;
+                const invalid = await client.callTool({
+                    name: "seq_starter_events_search",
+                    arguments: {
+                        fromDateUtc: "2026-01-02T00:00:00Z",
+                        toDateUtc: "2026-01-01T00:00:00Z",
+                    },
+                });
+                assert.equal(invalid.isError, true);
+                assert.match(
+                    JSON.parse(invalid.content[0].text).detail,
+                    /must be before/,
+                );
+                assert.equal(fakeSeq.requests.length, requestCount);
             },
         );
     } finally {
@@ -970,6 +1331,9 @@ test("seq_starter_data_query sends q as a query parameter for POST", async () =>
                     name: "seq_starter_data_query",
                     arguments: {
                         q: "select count(*) as Count from stream",
+                        signalId: "signal-test",
+                        fromDateUtc: "2026-01-01T00:00:00Z",
+                        toDateUtc: "2026-01-01T01:00:00Z",
                         count: 10,
                         usePost: true,
                     },
@@ -979,15 +1343,96 @@ test("seq_starter_data_query sends q as a query parameter for POST", async () =>
                 const payload = JSON.parse(result.content[0].text);
                 assert.deepEqual(payload.query, {
                     q: "select count(*) as Count from stream",
-                    count: "10",
+                    signal: "signal-test",
+                    rangeStartUtc: "2026-01-01T00:00:00.000Z",
+                    rangeEndUtc: "2026-01-01T01:00:00.000Z",
                 });
                 assert.deepEqual(payload.body, {});
+                assert.equal(payload.Rows.length, 10);
+                assert.equal(payload.RowsTruncated, true);
                 assert.equal(fakeSeq.requests.at(-1)?.method, "POST");
                 assert.equal(fakeSeq.requests.at(-1)?.path, "/api/data");
             },
         );
     } finally {
         await fakeSeq.close();
+    }
+});
+
+test("starter, generic invoker and route alias collect Seq events over WebSocket", async () => {
+    const upstream = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await once(upstream, "listening");
+    const address = upstream.address();
+    assert.equal(typeof address, "object");
+    const event = { Id: "event-1", RenderedMessage: "Fixture event" };
+    const upgrades = [];
+    upstream.on("connection", (peer, request) => {
+        upgrades.push(request);
+        peer.send(JSON.stringify(event));
+        peer.close(1000);
+    });
+
+    const options = { signal: "signal-test", wait: "1", render: "true" };
+    try {
+        await withClient(
+            {
+                SEQ_URL: `http://127.0.0.1:${address.port}/seq/api`,
+                SEQ_API_KEY: "test-api-key",
+            },
+            async (client) => {
+                const requests = [
+                    {
+                        name: "seq_starter_events_stream",
+                        arguments: {
+                            signal: options.signal,
+                            wait: 1,
+                            render: true,
+                        },
+                    },
+                    {
+                        name: "seq_api_request",
+                        arguments: {
+                            method: "GET",
+                            path: "api/events/stream",
+                            query: options,
+                        },
+                    },
+                    {
+                        name: "seq_get_api_events_stream",
+                        arguments: { query: options },
+                    },
+                ];
+                for (const [index, request] of requests.entries()) {
+                    const response = await client.callTool(request);
+                    const payload = JSON.parse(response.content[0].text);
+                    assert.equal(
+                        response.isError,
+                        undefined,
+                        response.content[0].text,
+                    );
+                    assert.deepEqual(
+                        (index === 0 ? payload : payload.response).events,
+                        [event],
+                    );
+                }
+                const invalid = await client.callTool({
+                    name: "seq_get_api_events_stream",
+                    arguments: { query: { wait: "31" } },
+                });
+                assert.equal(invalid.isError, true);
+            },
+        );
+        assert.equal(upgrades.length, 3);
+        for (const request of upgrades) {
+            const url = new URL(request.url, "http://127.0.0.1");
+            assert.equal(url.pathname, "/seq/api/events/stream");
+            assert.equal(url.searchParams.get("signal"), "signal-test");
+            assert.match(url.searchParams.get("render"), /^true$/i);
+            assert.equal(request.headers["x-seq-apikey"], "test-api-key");
+        }
+    } finally {
+        for (const peer of upstream.clients) peer.terminate();
+        await new Promise((resolve) => upstream.close(resolve));
     }
 });
 

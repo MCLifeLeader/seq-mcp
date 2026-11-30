@@ -6,6 +6,7 @@ export interface SeqRequestOptions {
     query?: Record<string, string | number | boolean | undefined>;
     body?: unknown;
     contentType?: string;
+    signal?: AbortSignal;
 }
 
 export class SeqHttpError extends Error {
@@ -36,13 +37,22 @@ export class SeqHttpError extends Error {
 export class SeqNetworkError extends Error {
     public readonly endpoint: string;
     public readonly cause: unknown;
+    public readonly kind: "network" | "cancelled" | "timeout" | "redirect";
+    public readonly httpStatus?: number;
 
-    public constructor(endpoint: string, cause: unknown) {
+    public constructor(
+        endpoint: string,
+        cause: unknown,
+        kind: SeqNetworkError["kind"] = "network",
+        httpStatus?: number,
+    ) {
         const message = cause instanceof Error ? cause.message : String(cause);
         super(`Seq network request failed for ${endpoint}: ${message}`);
         this.name = "SeqNetworkError";
         this.endpoint = endpoint;
         this.cause = cause;
+        this.kind = kind;
+        this.httpStatus = httpStatus;
     }
 }
 
@@ -58,21 +68,24 @@ export class SeqRequestValidationError extends Error {
 
 export class SeqResponseTooLargeError extends Error {
     public readonly endpoint: string;
-    public readonly responseBytes: number;
+    public readonly responseBytes: number | undefined;
     public readonly maxResponseBytes: number;
+    public readonly httpStatus?: number;
 
     public constructor(
         endpoint: string,
-        responseBytes: number,
+        responseBytes: number | undefined,
         maxResponseBytes: number,
+        httpStatus?: number,
     ) {
         super(
-            `Seq response exceeded ${maxResponseBytes} bytes for ${endpoint} (${responseBytes} bytes).`,
+            `Seq response exceeded ${maxResponseBytes} bytes for ${endpoint}${responseBytes === undefined ? "" : ` (${responseBytes} bytes)`}.`,
         );
         this.name = "SeqResponseTooLargeError";
         this.endpoint = endpoint;
         this.responseBytes = responseBytes;
         this.maxResponseBytes = maxResponseBytes;
+        this.httpStatus = httpStatus;
     }
 }
 
@@ -80,6 +93,49 @@ function isJsonContentType(contentType: string): boolean {
     const mediaType = contentType.toLowerCase().split(";", 1)[0]?.trim() ?? "";
 
     return mediaType === "application/json" || mediaType.endsWith("+json");
+}
+
+function isSafePathSegment(value: string): boolean {
+    return (
+        value.length > 0 &&
+        value !== "." &&
+        value !== ".." &&
+        !/[/\\\x00-\x1f\x7f]|%[0-9a-f]{2}/i.test(value)
+    );
+}
+
+export function encodeSeqPathSegment(value: string): string {
+    if (isSafePathSegment(value)) {
+        try {
+            return encodeURIComponent(value);
+        } catch {
+            // Report invalid Unicode through the same validation contract.
+        }
+    }
+
+    throw new SeqRequestValidationError(
+        "pathParams",
+        "Each path parameter must be a valid URL path segment.",
+    );
+}
+
+function validateRoutePath(path: string): void {
+    try {
+        const segments = path.replace(/^\//, "").replace(/\/$/, "").split("/");
+        if (
+            !path.startsWith("//") &&
+            !/[:?#\\\s]/.test(path) &&
+            segments.every((segment) =>
+                isSafePathSegment(decodeURIComponent(segment)),
+            )
+        ) {
+            return;
+        }
+    } catch {
+        // Invalid URL encoding is reported as a path validation failure.
+    }
+
+    throw new SeqRequestValidationError("path", "Invalid Seq route path.");
 }
 
 export class SeqClient {
@@ -118,9 +174,10 @@ export class SeqClient {
         return new URL("health", this.rootBase).toString();
     }
 
-    public async getHealth(): Promise<unknown> {
+    public async getHealth(signal?: AbortSignal): Promise<unknown> {
         return this.sendRequest(new URL("health", this.rootBase), {
             method: "GET",
+            signal,
         });
     }
 
@@ -132,6 +189,61 @@ export class SeqClient {
         const endpoint = this.resolveEndpoint(options.path);
 
         return this.sendRequest(endpoint, options);
+    }
+
+    public async requestDiscoveredResource(
+        path: string,
+        signal?: AbortSignal,
+    ): Promise<unknown> {
+        const invalidLink = () =>
+            new SeqRequestValidationError(
+                "discovery",
+                "Discovered resource URL must identify an API resource in the configured Seq deployment.",
+            );
+
+        const absolutePath = /^https?:\/\/[^/]+(\/.*)$/i.exec(path)?.[1];
+        const discoveryPath = absolutePath ?? path;
+        if (!discoveryPath.endsWith("/resources") || /[?#\\\s]/.test(path)) {
+            throw invalidLink();
+        }
+
+        validateRoutePath(discoveryPath);
+        const apiPrefix = `${this.apiBasePath}/`;
+        let pathname: string;
+
+        if (absolutePath) {
+            const url = URL.parse(path);
+            if (
+                !url ||
+                url.origin !== this.apiBase.origin ||
+                url.username ||
+                url.password ||
+                url.pathname !== absolutePath
+            ) {
+                throw invalidLink();
+            }
+            pathname = url.pathname;
+        } else if (discoveryPath.startsWith(apiPrefix)) {
+            pathname = discoveryPath;
+        } else {
+            const relativePath = discoveryPath.replace(/^\//, "");
+            if (
+                discoveryPath.startsWith("/") &&
+                !relativePath.startsWith("api/")
+            ) {
+                throw invalidLink();
+            }
+            pathname = `${apiPrefix}${relativePath.replace(/^api\//, "")}`;
+        }
+
+        if (!pathname.startsWith(apiPrefix)) {
+            throw invalidLink();
+        }
+
+        return this.sendRequest(this.endpointWithPath(pathname), {
+            method: "GET",
+            signal,
+        });
     }
 
     private async sendRequest(
@@ -146,8 +258,13 @@ export class SeqClient {
 
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+        const signal = options.signal
+            ? AbortSignal.any([controller.signal, options.signal])
+            : controller.signal;
+        let httpStatus: number | undefined;
 
         try {
+            signal.throwIfAborted();
             const method = options.method ?? "GET";
             const headers: Record<string, string> = {
                 "X-Seq-ApiKey": this.apiKey,
@@ -175,8 +292,24 @@ export class SeqClient {
                 method,
                 headers,
                 body: requestPayload,
-                signal: controller.signal,
+                redirect: "manual",
+                signal,
             });
+            httpStatus = response.status;
+
+            if (
+                response.status >= 300 &&
+                response.status < 400 &&
+                response.headers.has("location")
+            ) {
+                await response.body?.cancel().catch(() => undefined);
+                throw new SeqNetworkError(
+                    endpoint.pathname,
+                    "Seq redirected the request. Configure SEQ_URL with the final destination.",
+                    "redirect",
+                    httpStatus,
+                );
+            }
 
             const contentLength = response.headers.get("content-length");
             if (contentLength) {
@@ -190,6 +323,7 @@ export class SeqClient {
                         endpoint.pathname,
                         parsedContentLength,
                         this.maxResponseBytes,
+                        httpStatus,
                     );
                 }
             }
@@ -219,20 +353,40 @@ export class SeqClient {
         } catch (error: unknown) {
             if (
                 error instanceof SeqHttpError ||
+                error instanceof SeqNetworkError ||
                 error instanceof SeqRequestValidationError ||
                 error instanceof SeqResponseTooLargeError
             ) {
                 throw error;
             }
 
-            if (error instanceof Error && error.name === "AbortError") {
+            if (
+                options.signal?.aborted &&
+                signal.reason === options.signal.reason
+            ) {
                 throw new SeqNetworkError(
                     endpoint.pathname,
-                    "Request timed out",
+                    "Request cancelled",
+                    "cancelled",
+                    httpStatus,
                 );
             }
 
-            throw new SeqNetworkError(endpoint.pathname, error);
+            if (controller.signal.aborted) {
+                throw new SeqNetworkError(
+                    endpoint.pathname,
+                    "Request timed out",
+                    "timeout",
+                    httpStatus,
+                );
+            }
+
+            throw new SeqNetworkError(
+                endpoint.pathname,
+                error,
+                "network",
+                httpStatus,
+            );
         } finally {
             clearTimeout(timer);
         }
@@ -268,6 +422,7 @@ export class SeqClient {
                         endpoint.pathname,
                         responseBytes,
                         this.maxResponseBytes,
+                        response.status,
                     );
                 }
 
@@ -281,31 +436,41 @@ export class SeqClient {
     }
 
     private resolveEndpoint(path: string): URL {
-        let normalizedPath = path.replace(/^\/+/, "");
-
-        if (normalizedPath === "") {
+        if (path === "" || path === "/") {
             return new URL(this.apiBase.toString());
         }
 
-        if (
-            this.apiBasePath.endsWith("/api") &&
-            !/^api(?:\/|$)/i.test(normalizedPath)
-        ) {
-            return new URL(normalizedPath, this.rootBase);
-        }
+        validateRoutePath(path);
+        const relativePath = path.replace(/^\//, "");
 
         if (this.apiBasePath.endsWith("/api")) {
-            normalizedPath = normalizedPath.replace(/^api(?:\/|$)/i, "");
-
-            if (normalizedPath === "") {
+            const apiRoute = /^api(?:\/|$)/i.exec(relativePath);
+            if (!apiRoute) {
+                return this.endpointWithPath(
+                    `${this.rootBase.pathname}${relativePath}`,
+                );
+            }
+            if (apiRoute[0] === relativePath) {
                 return new URL(this.apiBase.toString());
             }
+            return this.endpointWithPath(
+                `${this.apiBasePath}/${relativePath.slice(apiRoute[0].length)}`,
+            );
         }
 
-        return new URL(
-            normalizedPath,
-            `${this.apiBase.toString().replace(/\/+$/, "")}/`,
-        );
+        return this.endpointWithPath(`${this.apiBasePath}/${relativePath}`);
+    }
+
+    private endpointWithPath(pathname: string): URL {
+        const endpoint = new URL(this.apiBase);
+        endpoint.pathname = pathname;
+        if (endpoint.pathname !== pathname) {
+            throw new SeqRequestValidationError(
+                "path",
+                "Seq route path changed during URL normalization.",
+            );
+        }
+        return endpoint;
     }
 
     private parsePayload(contentType: string, payloadBytes: Buffer): unknown {

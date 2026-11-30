@@ -9,6 +9,7 @@ on:
             - "Dockerfile"
             - "compose.mcp.yaml"
             - ".dockerignore"
+            - ".env.example"
             - "assets/**"
             - "build-docker-image.sh"
             - "build-docker-image.ps1"
@@ -17,6 +18,7 @@ on:
             - "scripts/build-image.sh"
             - "scripts/build-image.ps1"
             - "scripts/update-catalog-manifests.ps1"
+            - "scripts/validate-compose-config.mjs"
             - "src/**"
             - "test/**"
             - ".nvmrc"
@@ -29,6 +31,7 @@ on:
             - "Dockerfile"
             - "compose.mcp.yaml"
             - ".dockerignore"
+            - ".env.example"
             - "assets/**"
             - "build-docker-image.sh"
             - "build-docker-image.ps1"
@@ -37,6 +40,7 @@ on:
             - "scripts/build-image.sh"
             - "scripts/build-image.ps1"
             - "scripts/update-catalog-manifests.ps1"
+            - "scripts/validate-compose-config.mjs"
             - "src/**"
             - "test/**"
             - ".nvmrc"
@@ -88,6 +92,9 @@ jobs:
             - name: Validate generated catalog files are current
               shell: bash
               run: git diff --exit-code -- catalog/docker-mcp-toolkit.yaml
+
+            - name: Validate Compose configuration forwarding
+              run: node scripts/validate-compose-config.mjs
 
             - name: Validate startup contract without required env
               shell: bash

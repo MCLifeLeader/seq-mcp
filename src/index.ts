@@ -3,9 +3,11 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import process from "node:process";
 import { z } from "zod";
 import { loadConfig, type ServerConfig } from "./config.js";
-import { formatJson } from "./format.js";
+import { formatJson, paginateJsonEntries } from "./format.js";
 import { IdleLifetime, loadIdleTimeoutMs } from "./idle-lifetime.js";
+import { resolveQueryWindow } from "./query-window.js";
 import {
+    encodeSeqPathSegment,
     SeqClient,
     SeqHttpError,
     SeqNetworkError,
@@ -53,6 +55,12 @@ const MAX_STRING_VALUE_LENGTH = 2_048;
 const MAX_ROUTE_TEMPLATE_LENGTH = 256;
 const MAX_RESOLVED_PATH_LENGTH = 4_096;
 const MAX_DISCOVERED_LINKS = 1_000;
+const READ_ONLY_POST_ROUTES = new Set([
+    "api/data",
+    "api/events/scan",
+    "api/events/signal",
+    "api/events/tabulate",
+]);
 const OWNERSHIP_SCOPED_LIST_QUERY = Object.freeze({
     shared: "true",
     personal: "true",
@@ -106,8 +114,9 @@ function getSeqClient(): SeqClient {
     return seq;
 }
 
-function okResult(value: unknown): ToolResult {
+function okResult(value: unknown, isError = false): ToolResult {
     return {
+        ...(isError ? { isError } : {}),
         content: [
             {
                 type: "text",
@@ -347,7 +356,7 @@ function resolvePathTemplate(
                 );
             }
 
-            return encodeURIComponent(value);
+            return encodeSeqPathSegment(value);
         },
     );
 
@@ -363,6 +372,13 @@ function resolvePathTemplate(
 
 type SeqMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
+function isReadOnlyRoute({ method, path }: SeqRouteCatalogEntry): boolean {
+    return (
+        (method === "GET" && path !== "oidc/challenge") ||
+        (method === "POST" && READ_ONLY_POST_ROUTES.has(path))
+    );
+}
+
 function findCatalogEntry(
     method: SeqMethod,
     path: string,
@@ -375,6 +391,7 @@ function findCatalogEntry(
 async function callCatalogRoute(
     method: SeqMethod,
     path: string,
+    signal: AbortSignal,
     options?: {
         pathParams?: Record<string, string>;
         query?: Record<string, string | undefined>;
@@ -386,30 +403,36 @@ async function callCatalogRoute(
     return getSeqClient().request({
         method,
         path: resolvedPath,
+        signal,
         query: options?.query,
         body: options?.body,
         contentType: options?.contentType,
     });
 }
 
-async function discoverLiveLinks(): Promise<
-    Array<{ source: string; name: string; route: string }>
-> {
+async function discoverLiveLinks(
+    signal: AbortSignal,
+): Promise<Array<{ source: string; name: string; route: string }>> {
     const root = (await getSeqClient().request({
         method: "GET",
         path: "",
+        signal,
     })) as {
         Links?: Record<string, string>;
     };
 
     const links: Array<{ source: string; name: string; route: string }> = [];
-    const rootLinks = root.Links ?? {};
+    const rootLinks = root?.Links ?? {};
 
     for (const [name, route] of Object.entries(rootLinks)) {
+        signal.throwIfAborted();
         if (links.length >= MAX_DISCOVERED_LINKS) {
             break;
         }
 
+        if (typeof route !== "string") {
+            continue;
+        }
         links.push({ source: "api", name, route });
 
         if (!route.endsWith("/resources")) {
@@ -417,25 +440,28 @@ async function discoverLiveLinks(): Promise<
         }
 
         try {
-            const resourceDoc = (await getSeqClient().request({
-                method: "GET",
-                path: route,
-            })) as { Links?: Record<string, string> };
+            const resourceDoc = (await getSeqClient().requestDiscoveredResource(
+                route,
+                signal,
+            )) as { Links?: Record<string, string> };
 
             for (const [resourceName, resourceRoute] of Object.entries(
-                resourceDoc.Links ?? {},
+                resourceDoc?.Links ?? {},
             )) {
                 if (links.length >= MAX_DISCOVERED_LINKS) {
                     break;
                 }
 
-                links.push({
-                    source: route,
-                    name: resourceName,
-                    route: resourceRoute,
-                });
+                if (typeof resourceRoute === "string") {
+                    links.push({
+                        source: route,
+                        name: resourceName,
+                        route: resourceRoute,
+                    });
+                }
             }
         } catch {
+            signal.throwIfAborted();
             // Continue discovery even when some resources are restricted by permissions.
         }
     }
@@ -443,8 +469,11 @@ async function discoverLiveLinks(): Promise<
     return links;
 }
 
-function callOwnershipScopedListRoute(path: string): Promise<unknown> {
-    return callCatalogRoute("GET", path, {
+function callOwnershipScopedListRoute(
+    path: string,
+    signal: AbortSignal,
+): Promise<unknown> {
+    return callCatalogRoute("GET", path, signal, {
         query: OWNERSHIP_SCOPED_LIST_QUERY,
     });
 }
@@ -557,8 +586,8 @@ const AGENT_GUIDE = Object.freeze({
         "Use seq_starter_overview to learn the current user, diagnostics status, signals, and workspaces.",
         "Use seq_starter_events_search for log/event retrieval by Seq filter, signal, count, and UTC time range.",
         "Use seq_starter_data_query for Seq SQL-style q queries and aggregations.",
-        "Use seq_api_catalog to find an official route template before seq_api_request.",
-        "Use seq_api_request only with cataloged routes and explicit method/path/pathParams/query/body values.",
+        "Use seq_api_catalog to find an enabled route template before seq_api_request. Continue with nextOffset when present.",
+        "Use seq_api_request only with enabled routes and explicit method/path/pathParams/query/body values.",
     ],
     toolSelection: {
         serverLifetime:
@@ -641,14 +670,14 @@ server.tool(
     "seq_starter_overview",
     "Run a safe read-only overview: API root, current user, diagnostics status, shared/personal signals, and shared/personal workspaces.",
     {},
-    async () => {
+    async (_, { signal }) => {
         return withGracefulErrors("seq_starter_overview", async () => {
             const calls = await Promise.allSettled([
-                callCatalogRoute("GET", "api", {}),
-                callCatalogRoute("GET", "api/users/current", {}),
-                callCatalogRoute("GET", "api/diagnostics/status", {}),
-                callOwnershipScopedListRoute("api/signals"),
-                callOwnershipScopedListRoute("api/workspaces"),
+                callCatalogRoute("GET", "api", signal),
+                callCatalogRoute("GET", "api/users/current", signal),
+                callCatalogRoute("GET", "api/diagnostics/status", signal),
+                callOwnershipScopedListRoute("api/signals", signal),
+                callOwnershipScopedListRoute("api/workspaces", signal),
             ]);
 
             const valueOrError = (
@@ -682,14 +711,12 @@ server.tool(
     "seq_starter_events_search",
     "Search Seq events with a bounded count, optional Seq filter, signal id/name, UTC time window, and rendered message output.",
     {
-        filter: z
-            .string()
+        filter: constrainedStringSchema
             .optional()
             .describe(
                 "Seq filter expression, for example @Level = 'Error' or RequestPath like '/api%'. Common @Level aliases are expanded.",
             ),
-        signal: z
-            .string()
+        signal: constrainedStringSchema
             .optional()
             .describe("Optional Seq signal id/name to scope the event search."),
         count: z
@@ -704,13 +731,13 @@ server.tool(
             .string()
             .optional()
             .describe(
-                "Inclusive UTC start time, for example 2026-05-11T00:00:00Z.",
+                "Inclusive ISO 8601 UTC start time. The default window is one hour and the maximum is seven days.",
             ),
         toDateUtc: z
             .string()
             .optional()
             .describe(
-                "Exclusive UTC end time, for example 2026-05-11T01:00:00Z.",
+                "Exclusive ISO 8601 UTC end time. Omit both bounds to search the last hour.",
             ),
         render: z
             .boolean()
@@ -718,18 +745,25 @@ server.tool(
             .default(false)
             .describe("When true, ask Seq to include rendered event messages."),
     },
-    async ({ filter, signal, count, fromDateUtc, toDateUtc, render }) => {
+    async (
+        { filter, signal, count, fromDateUtc, toDateUtc, render },
+        { signal: requestSignal },
+    ) => {
         const route = findCatalogEntry("GET", "api/events");
         return withGracefulErrors(
             "seq_starter_events_search",
             async () =>
-                callCatalogRoute("GET", "api/events", {
+                callCatalogRoute("GET", "api/events", requestSignal, {
                     query: {
                         filter: expandCommonLevelAliases(filter),
                         signal,
                         count: String(count),
-                        fromDateUtc,
-                        toDateUtc,
+                        ...resolveQueryWindow(
+                            fromDateUtc,
+                            toDateUtc,
+                            undefined,
+                            "api/events",
+                        ),
                         render: String(render),
                     },
                 }),
@@ -742,7 +776,7 @@ server.tool(
     "seq_starter_event_by_id",
     "Fetch one Seq event by event id, optionally including rendered message text.",
     {
-        id: z.string().min(1).describe("Seq event id."),
+        id: constrainedStringSchema.describe("Seq event id."),
         render: z
             .boolean()
             .optional()
@@ -751,12 +785,12 @@ server.tool(
                 "When true, ask Seq to include rendered event message text.",
             ),
     },
-    async ({ id, render }) => {
+    async ({ id, render }, { signal }) => {
         const route = findCatalogEntry("GET", "api/events/{id}");
         return withGracefulErrors(
             "seq_starter_event_by_id",
             async () =>
-                callCatalogRoute("GET", "api/events/{id}", {
+                callCatalogRoute("GET", "api/events/{id}", signal, {
                     pathParams: { id },
                     query: { render: String(render) },
                 }),
@@ -769,27 +803,23 @@ server.tool(
     "seq_starter_data_query",
     "Run a bounded Seq data query using the q language for aggregation, projection, and analysis.",
     {
-        q: z
-            .string()
-            .min(1)
-            .describe(
-                "Seq q query, for example select count(*) as Count from stream. Keep it scoped with time range/count when possible.",
-            ),
-        signalId: z
-            .string()
+        q: constrainedStringSchema.describe(
+            "Seq q query, up to 2,048 characters, for example select count(*) as Count from stream.",
+        ),
+        signalId: constrainedStringSchema
             .optional()
             .describe("Optional signal id to scope the query."),
         fromDateUtc: z
             .string()
             .optional()
             .describe(
-                "Inclusive UTC start time, for example 2026-05-11T00:00:00Z.",
+                "Inclusive ISO 8601 UTC start time. The default window is one hour and the maximum is seven days.",
             ),
         toDateUtc: z
             .string()
             .optional()
             .describe(
-                "Exclusive UTC end time, for example 2026-05-11T01:00:00Z.",
+                "Exclusive ISO 8601 UTC end time. Omit both bounds to query the last hour.",
             ),
         count: z
             .number()
@@ -799,31 +829,62 @@ server.tool(
             .optional()
             .default(100)
             .describe(
-                "Maximum rows/events to return, from 1 to 500. Default 100.",
+                "Maximum SQL rows returned to the client, from 1 to 500. Default 100.",
             ),
         usePost: z
             .boolean()
             .optional()
             .default(false)
-            .describe("Use POST for long q queries; GET is the default."),
+            .describe(
+                "Use POST instead of GET. Both send q as a query parameter.",
+            ),
     },
-    async ({ q, signalId, fromDateUtc, toDateUtc, count, usePost }) => {
+    async (
+        { q, signalId, fromDateUtc, toDateUtc, count, usePost },
+        { signal },
+    ) => {
         const method: SeqMethod = usePost ? "POST" : "GET";
         const route = findCatalogEntry(method, "api/data");
 
         return withGracefulErrors(
             "seq_starter_data_query",
-            async () =>
-                callCatalogRoute(method, "api/data", {
-                    query: {
-                        q,
-                        signalId,
-                        fromDateUtc,
-                        toDateUtc,
-                        count: String(count),
+            async () => {
+                const range = resolveQueryWindow(
+                    fromDateUtc,
+                    toDateUtc,
+                    undefined,
+                    "api/data",
+                );
+                const response = await callCatalogRoute(
+                    method,
+                    "api/data",
+                    signal,
+                    {
+                        query: {
+                            q,
+                            signal: signalId,
+                            rangeStartUtc: range.fromDateUtc,
+                            rangeEndUtc: range.toDateUtc,
+                            count: String(count),
+                        },
+                        body: usePost ? {} : undefined,
                     },
-                    body: usePost ? {} : undefined,
-                }),
+                );
+                if (
+                    response !== null &&
+                    typeof response === "object" &&
+                    "Rows" in response &&
+                    Array.isArray(response.Rows) &&
+                    response.Rows.length > count
+                ) {
+                    return {
+                        ...response,
+                        Rows: response.Rows.slice(0, count),
+                        RowsTruncated: true,
+                    };
+                }
+                return response;
+            },
             route?.permission,
         );
     },
@@ -833,11 +894,11 @@ server.tool(
     "seq_starter_signals_list",
     "List shared and personal Seq signals visible to the configured API key.",
     {},
-    async () => {
+    async (_, { signal }) => {
         const route = findCatalogEntry("GET", "api/signals");
         return withGracefulErrors(
             "seq_starter_signals_list",
-            async () => callOwnershipScopedListRoute("api/signals"),
+            async () => callOwnershipScopedListRoute("api/signals", signal),
             route?.permission,
         );
     },
@@ -847,14 +908,14 @@ server.tool(
     "seq_starter_signal_by_id",
     "Fetch one Seq signal by id.",
     {
-        id: z.string().min(1).describe("Seq signal id."),
+        id: constrainedStringSchema.describe("Seq signal id."),
     },
-    async ({ id }) => {
+    async ({ id }, { signal }) => {
         const route = findCatalogEntry("GET", "api/signals/{id}");
         return withGracefulErrors(
             "seq_starter_signal_by_id",
             async () =>
-                callCatalogRoute("GET", "api/signals/{id}", {
+                callCatalogRoute("GET", "api/signals/{id}", signal, {
                     pathParams: { id },
                 }),
             route?.permission,
@@ -866,11 +927,11 @@ server.tool(
     "seq_starter_dashboards_list",
     "List shared and personal Seq dashboards visible to the configured API key.",
     {},
-    async () => {
+    async (_, { signal }) => {
         const route = findCatalogEntry("GET", "api/dashboards");
         return withGracefulErrors(
             "seq_starter_dashboards_list",
-            async () => callOwnershipScopedListRoute("api/dashboards"),
+            async () => callOwnershipScopedListRoute("api/dashboards", signal),
             route?.permission,
         );
     },
@@ -880,11 +941,11 @@ server.tool(
     "seq_starter_alerts_list",
     "List shared and personal Seq alerts visible to the configured API key.",
     {},
-    async () => {
+    async (_, { signal }) => {
         const route = findCatalogEntry("GET", "api/alerts");
         return withGracefulErrors(
             "seq_starter_alerts_list",
-            async () => callOwnershipScopedListRoute("api/alerts"),
+            async () => callOwnershipScopedListRoute("api/alerts", signal),
             route?.permission,
         );
     },
@@ -894,12 +955,10 @@ server.tool(
     "seq_starter_events_stream",
     "Poll the bounded Seq events stream endpoint for recent/new events with optional filter and signal scope.",
     {
-        filter: z
-            .string()
+        filter: constrainedStringSchema
             .optional()
             .describe("Optional Seq filter expression for streamed events."),
-        signal: z
-            .string()
+        signal: constrainedStringSchema
             .optional()
             .describe("Optional Seq signal id/name to scope streamed events."),
         wait: z
@@ -916,12 +975,12 @@ server.tool(
             .default(false)
             .describe("When true, ask Seq to include rendered event messages."),
     },
-    async ({ filter, signal, wait, render }) => {
+    async ({ filter, signal, wait, render }, { signal: requestSignal }) => {
         const route = findCatalogEntry("GET", "api/events/stream");
         return withGracefulErrors(
             "seq_starter_events_stream",
             async () =>
-                callCatalogRoute("GET", "api/events/stream", {
+                callCatalogRoute("GET", "api/events/stream", requestSignal, {
                     query: {
                         filter,
                         signal,
@@ -944,14 +1003,14 @@ server.tool(
             recommendedProcess: AGENT_GUIDE.recommendedProcess,
             toolSelection: AGENT_GUIDE.toolSelection,
             examples: AGENT_GUIDE.examples,
-            note: "Use seq_api_catalog and seq_api_request for full API surface access.",
+            note: "Use seq_api_catalog to find enabled routes for seq_api_request.",
         });
     },
 );
 
 server.tool(
     "seq_connection_test",
-    "Validate Seq connectivity, authentication, resolved API base URL, and host-root health endpoint.",
+    "Check Seq reachability and health, and verify the API key has read access to diagnostics.",
     {
         includeApiInfo: z
             .boolean()
@@ -959,31 +1018,60 @@ server.tool(
             .default(true)
             .describe("When true, also fetch the Seq API root document."),
     },
-    async ({ includeApiInfo }) => {
-        return withGracefulErrors("seq_connection_test", async () => {
-            const seqClient = getSeqClient();
-            const health = await seqClient.getHealth();
-            const result: Record<string, unknown> = {
-                seqApiBase: seqClient.getApiBaseUrl(),
-                seqHealthUrl: seqClient.getHealthUrl(),
-                health,
-            };
+    async ({ includeApiInfo }, { signal }) => {
+        const client = getSeqClient();
+        const authPath = "api/diagnostics/status";
+        const [health, auth, api] = await Promise.allSettled([
+            client.getHealth(signal),
+            client.request({ method: "GET", path: authPath, signal }),
+            includeApiInfo
+                ? client.request({ method: "GET", path: "", signal })
+                : Promise.resolve(undefined),
+        ]);
 
-            if (includeApiInfo) {
-                result.api = await seqClient.request({
-                    method: "GET",
-                    path: "",
-                });
-            }
-
-            return result;
-        });
+        const httpStatus = (probe: PromiseSettledResult<unknown>) =>
+            probe.status === "rejected" && probe.reason instanceof SeqHttpError
+                ? probe.reason.status
+                : undefined;
+        const valueOrUnavailable = (probe: PromiseSettledResult<unknown>) =>
+            probe.status === "fulfilled"
+                ? probe.value
+                : { available: false, httpStatus: httpStatus(probe) };
+        const authStatus = httpStatus(auth);
+        const probes = includeApiInfo ? [health, auth, api] : [health, auth];
+        const result = {
+            seqApiBase: client.getApiBaseUrl(),
+            seqHealthUrl: client.getHealthUrl(),
+            reachable: probes.some(
+                (probe) =>
+                    probe.status === "fulfilled" ||
+                    httpStatus(probe) !== undefined,
+            ),
+            health: valueOrUnavailable(health),
+            authentication: {
+                endpoint: authPath,
+                status:
+                    auth.status === "fulfilled"
+                        ? "verified"
+                        : authStatus === 401
+                          ? "rejected"
+                          : authStatus === 403
+                            ? "insufficient_permissions"
+                            : "unverified",
+                httpStatus: authStatus,
+            },
+            ...(includeApiInfo ? { api: valueOrUnavailable(api) } : {}),
+        };
+        return okResult(
+            result,
+            probes.some((probe) => probe.status === "rejected"),
+        );
     },
 );
 
 server.tool(
     "seq_api_catalog",
-    "Search the built-in official Seq route catalog by method, permission, or text before making advanced API calls.",
+    "Search the official Seq route catalog by method, permission, or text. Use nextOffset to request another page.",
     {
         method: z
             .enum(["GET", "POST", "PUT", "PATCH", "DELETE"])
@@ -1006,8 +1094,25 @@ server.tool(
             .optional()
             .default(false)
             .describe("When true, include notes from the route catalog."),
+        offset: z
+            .number()
+            .int()
+            .min(0)
+            .max(Number.MAX_SAFE_INTEGER)
+            .default(0)
+            .describe(
+                "Start position in the filtered catalog. Use nextOffset from the previous page.",
+            ),
+        limit: z
+            .number()
+            .int()
+            .min(1)
+            .max(50)
+            .default(25)
+            .describe("Maximum entries per page, from 1 to 50. Default 25."),
     },
-    async ({ method, permission, search, includeNotes }) => {
+    async ({ method, permission, search, includeNotes, offset, limit }) => {
+        const { seqAllowMutations } = getConfig();
         const filtered = SEQ_ROUTE_CATALOG.filter((entry) => {
             if (method && entry.method !== method) {
                 return false;
@@ -1036,12 +1141,10 @@ server.tool(
             permission: entry.permission,
             additional: entry.additional,
             notes: includeNotes ? entry.notes : undefined,
+            enabled: seqAllowMutations || isReadOnlyRoute(entry),
         }));
 
-        return okResult({
-            total: filtered.length,
-            entries: filtered,
-        });
+        return okResult(paginateJsonEntries(filtered, offset, limit));
     },
 );
 
@@ -1056,9 +1159,9 @@ server.tool(
                 "Optional case-insensitive source route filter, for example api/events/resources.",
             ),
     },
-    async ({ sourceFilter }) => {
+    async ({ sourceFilter }, { signal }) => {
         return withGracefulErrors("seq_api_live_links", async () => {
-            const links = await discoverLiveLinks();
+            const links = await discoverLiveLinks(signal);
             const filtered = sourceFilter
                 ? links.filter((l) =>
                       l.source
@@ -1077,7 +1180,7 @@ server.tool(
 
 server.tool(
     "seq_api_request",
-    "Execute an advanced Seq API request against an official cataloged route template. Use seq_api_catalog first to choose method/path.",
+    "Execute an advanced Seq API request against an official cataloged route template. Use seq_api_catalog to find enabled routes.",
     {
         method: z
             .enum(["GET", "POST", "PUT", "PATCH", "DELETE"])
@@ -1094,101 +1197,97 @@ server.tool(
         body: bodySchema,
         contentType: contentTypeSchema,
     },
-    async ({ method, path, pathParams, query, body, contentType }) => {
+    async ({ method, path, ...args }, { signal }) => {
         const route = findCatalogEntry(method, path);
 
         return withGracefulErrors(
             "seq_api_request",
-            async () => {
-                ensureRecordWithinLimit(
-                    "pathParams",
-                    pathParams,
-                    MAX_PATH_PARAM_ENTRIES,
-                );
-                ensureRecordWithinLimit("query", query, MAX_QUERY_ENTRIES);
-
-                const catalogEntry =
-                    route ?? getCatalogEntryOrThrow(method, path);
-                const resolvedPath = resolvePathTemplate(path, pathParams);
-
-                const response = await getSeqClient().request({
-                    method,
-                    path: resolvedPath,
-                    query,
-                    body,
-                    contentType,
-                });
-
-                return {
-                    route: path,
-                    resolvedPath,
-                    method,
-                    permission: catalogEntry.permission,
-                    response,
-                };
-            },
+            async () =>
+                invokeCatalogEntry(
+                    route ?? getCatalogEntryOrThrow(method, path),
+                    args,
+                    signal,
+                ),
             route?.permission,
         );
     },
 );
 
-const seenToolNames = new Set<string>();
-for (const entry of SEQ_ROUTE_CATALOG) {
-    const toolName = `seq_${entry.method.toLowerCase()}_${slugify(entry.path)}`;
-    if (seenToolNames.has(toolName)) {
-        continue;
+async function invokeCatalogEntry(
+    entry: SeqRouteCatalogEntry,
+    args: {
+        pathParams?: Record<string, string>;
+        query?: Record<string, string>;
+        body?: unknown;
+        contentType?: string;
+    },
+    signal: AbortSignal,
+) {
+    if (!getConfig().seqAllowMutations && !isReadOnlyRoute(entry)) {
+        throw new SeqRequestValidationError(
+            entry.path,
+            "This route can change Seq state and requires SEQ_ALLOW_MUTATIONS=true on the server.",
+        );
     }
 
-    seenToolNames.add(toolName);
+    const { pathParams, query, body, contentType } = args;
+    ensureRecordWithinLimit("pathParams", pathParams, MAX_PATH_PARAM_ENTRIES);
+    ensureRecordWithinLimit("query", query, MAX_QUERY_ENTRIES);
+    const resolvedPath = resolvePathTemplate(entry.path, pathParams);
+    const response = await getSeqClient().request({
+        method: entry.method,
+        path: resolvedPath,
+        query,
+        body,
+        contentType,
+        signal,
+    });
 
-    server.tool(
-        toolName,
-        `Direct Seq ${entry.method} route alias for '${entry.path}'. Permission: ${entry.permission || "unknown"}.${entry.additional ? ` ${entry.additional}` : ""}`,
-        {
-            pathParams: pathParamsSchema,
-            query: querySchema,
-            body: bodySchema,
-            contentType: contentTypeSchema,
-        },
-        async ({ pathParams, query, body, contentType }) => {
-            return withGracefulErrors(
-                toolName,
-                async () => {
-                    ensureRecordWithinLimit(
-                        "pathParams",
-                        pathParams,
-                        MAX_PATH_PARAM_ENTRIES,
-                    );
-                    ensureRecordWithinLimit("query", query, MAX_QUERY_ENTRIES);
-                    const resolvedPath = resolvePathTemplate(
-                        entry.path,
-                        pathParams,
-                    );
-                    const response = await getSeqClient().request({
-                        method: entry.method,
-                        path: resolvedPath,
-                        query,
-                        body,
-                        contentType,
-                    });
+    return {
+        route: entry.path,
+        resolvedPath,
+        method: entry.method,
+        permission: entry.permission,
+        response,
+    };
+}
 
-                    return {
-                        route: entry.path,
-                        resolvedPath,
-                        method: entry.method,
-                        permission: entry.permission,
+function registerCatalogAliases(allowMutations: boolean): void {
+    const seenToolNames = new Set<string>();
+    for (const entry of SEQ_ROUTE_CATALOG) {
+        if (!allowMutations && !isReadOnlyRoute(entry)) {
+            continue;
+        }
+        const toolName = `seq_${entry.method.toLowerCase()}_${slugify(entry.path)}`;
+        if (seenToolNames.has(toolName)) {
+            continue;
+        }
+        seenToolNames.add(toolName);
+
+        server.tool(
+            toolName,
+            `Direct Seq ${entry.method} route alias for '${entry.path}'. Permission: ${entry.permission || "unknown"}.${entry.additional ? ` ${entry.additional}` : ""}`,
+            {
+                pathParams: pathParamsSchema,
+                query: querySchema,
+                body: bodySchema,
+                contentType: contentTypeSchema,
+            },
+            async (args, { signal }) =>
+                withGracefulErrors(
+                    toolName,
+                    async () => ({
+                        ...(await invokeCatalogEntry(entry, args, signal)),
                         additionalRequirements: entry.additional,
-                        response,
-                    };
-                },
-                entry.permission,
-            );
-        },
-    );
+                    }),
+                    entry.permission,
+                ),
+        );
+    }
 }
 
 async function start(): Promise<void> {
-    getConfig();
+    registerCatalogAliases(getConfig().seqAllowMutations);
     getSeqClient();
     idleLifetime = new IdleLifetime(loadIdleTimeoutMs(), () => {
         process.stderr.write(

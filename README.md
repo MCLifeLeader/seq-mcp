@@ -30,7 +30,7 @@ Required configuration:
 ## Available MCP Tools
 
 - `seq_agent_guide`: returns agent-focused tool selection rules, recommended workflows, examples, and safety limits.
-- `seq_connection_test`: validates Seq connectivity and API reachability, and reports the resolved root `/health` URL used for the check.
+- `seq_connection_test`: reports Seq reachability and health separately from API key verification against the diagnostics read endpoint.
 - `seq_starter_help`: lists the compact starter alias tools.
 - `seq_starter_overview`: quick health, user, diagnostics, signals, and workspace summary.
 - `seq_starter_events_search`: common event search by filter/signal/time range.
@@ -40,7 +40,7 @@ Required configuration:
 - `seq_starter_dashboards_list`: list dashboards.
 - `seq_starter_alerts_list`: list alerts.
 - `seq_starter_events_stream`: bounded live-tail style stream call.
-- `seq_api_catalog`: returns the full official Seq route/verb/permission catalog.
+- `seq_api_catalog`: lists official Seq routes, permissions, and whether each route is enabled. Pass `nextOffset` as `offset` to retrieve the next page.
 - `seq_api_live_links`: discovers live `name -> route` links from your Seq instance.
 - `seq_api_request`: generic verb/path invoker for official cataloged Seq API routes.
 - `seq_server_ttl`: report remaining idle lifetime without resetting the timer.
@@ -50,8 +50,10 @@ Required configuration:
 Scope note:
 
 - `seq_starter_*` tools are focused on common read workflows.
-- `seq_api_request` and `seq_<verb>_<route>` expose the broader HTTP API surface from the Seq endpoint catalog, including non-`GET` routes.
-- Generic requests are constrained to official route templates, with bounded query/path maps and request/response size limits to reduce accidental high-cost calls.
+- `seq_api_request` and `seq_<verb>_<route>` expose read routes by default, including read-only POST queries. Set `SEQ_ALLOW_MUTATIONS=true` on the server to enable routes that can change state. Seq still enforces the API key's permissions.
+- Generic requests are constrained to official route templates and the configured Seq deployment. Configure `SEQ_URL` with the final HTTP(S) URL because upstream redirects are rejected.
+- Starter event searches and SQL queries default to the last hour. Supply an ordered UTC time range of up to seven days. If you supply only one boundary, the server derives the other within an hour.
+- Results that exceed the MCP text limit return a valid JSON object with `truncated: true` and a preview. Narrow the request to retrieve the full result.
 
 ## Agent Usage Process
 
@@ -148,8 +150,8 @@ Current graceful handling includes:
 
 Health check behavior:
 
-- `seq_connection_test` always probes the Seq host root at `/health`.
-- If `SEQ_URL` is configured as either `http://host:port` or `http://host:port/api`, the health check resolves to `http://host:port/health`.
+- `seq_connection_test` probes `/health` relative to the configured Seq deployment. Both `http://host:port/seq` and `http://host:port/seq/api` use `http://host:port/seq/health`.
+- The same tool reports whether the diagnostics read probe verified the key, rejected it, or found insufficient permissions. Reachability is reported even when authentication fails.
 
 ## Local Run (Node)
 
@@ -310,6 +312,7 @@ Optional stability controls:
 - `SEQ_TIMEOUT_MS`: request timeout in milliseconds, default `30000`, bounded to `1000-120000`.
 - `SEQ_MAX_REQUEST_BYTES`: max outbound request body size, default `262144`.
 - `SEQ_MAX_RESPONSE_BYTES`: max inbound response size, default `1048576`.
+- `SEQ_ALLOW_MUTATIONS`: set to `true` to enable cataloged operations that can change Seq state. Defaults to `false`.
 
 If either is missing, the container exits immediately with a clear startup error.
 

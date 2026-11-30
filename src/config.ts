@@ -1,8 +1,23 @@
 import { z } from "zod";
 
 const configSchema = z.object({
-    seqUrl: z.string().url(),
+    seqUrl: z.string().transform((value, context) => {
+        try {
+            return normalizeSeqApiBase(value);
+        } catch {
+            context.addIssue({
+                code: "custom",
+                message:
+                    "SEQ_URL must be an HTTP(S) URL without credentials, query parameters, or a fragment.",
+            });
+            return z.NEVER;
+        }
+    }),
     seqApiKey: z.string().min(1),
+    seqAllowMutations: z
+        .enum(["true", "false"])
+        .default("false")
+        .transform((value) => value === "true"),
     seqTimeoutMs: z.number().int().min(1_000).max(120_000).default(30_000),
     seqMaxRequestBytes: z
         .number()
@@ -30,16 +45,19 @@ function parseOptionalInteger(raw: string | undefined): number | undefined {
 }
 
 function normalizeSeqApiBase(rawUrl: string): string {
-    const url = new URL(rawUrl);
-    const pathname = url.pathname.replace(/\/+$/, "");
-
-    if (pathname === "") {
-        url.pathname = "/api";
-    } else if (!pathname.endsWith("/api")) {
-        url.pathname = `${pathname}/api`;
+    const authority = /^https?:\/\/([^/?#\\\s]+)(?:\/|$)/i.exec(rawUrl)?.[1];
+    if (
+        !authority ||
+        authority.includes("@") ||
+        /[?#\\\x00-\x1f\x7f]/.test(rawUrl)
+    ) {
+        throw new Error("Invalid Seq URL.");
     }
 
-    return url.toString().replace(/\/+$/, "");
+    const url = new URL(rawUrl);
+    const pathname = url.pathname.replace(/\/+$/, "");
+    url.pathname = pathname.endsWith("/api") ? pathname : `${pathname}/api`;
+    return url.toString();
 }
 
 export function loadConfig(): ServerConfig {
@@ -56,6 +74,7 @@ export function loadConfig(): ServerConfig {
     const parsed = configSchema.safeParse({
         seqUrl: seqUrl,
         seqApiKey: seqApiKey,
+        seqAllowMutations: process.env.SEQ_ALLOW_MUTATIONS,
         seqTimeoutMs: timeoutRaw ?? 30_000,
         seqMaxRequestBytes: maxRequestBytesRaw ?? 262_144,
         seqMaxResponseBytes: maxResponseBytesRaw ?? 1_048_576,
@@ -70,13 +89,10 @@ export function loadConfig(): ServerConfig {
             .join("; ");
 
         throw new Error(
-            "Invalid configuration. Required: SEQ_URL and SEQ_API_KEY. Optional limits: SEQ_TIMEOUT_MS, SEQ_MAX_REQUEST_BYTES, SEQ_MAX_RESPONSE_BYTES. " +
+            "Invalid configuration. Required: SEQ_URL and SEQ_API_KEY. Optional settings: SEQ_ALLOW_MUTATIONS, SEQ_TIMEOUT_MS, SEQ_MAX_REQUEST_BYTES, SEQ_MAX_RESPONSE_BYTES. " +
                 `Details: ${details}`,
         );
     }
 
-    return {
-        ...parsed.data,
-        seqUrl: normalizeSeqApiBase(parsed.data.seqUrl),
-    };
+    return parsed.data;
 }

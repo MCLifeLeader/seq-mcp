@@ -133,7 +133,7 @@ test("invalid idle configuration fails at startup with an actionable error", asy
     }
 });
 
-test("idle expiry terminates an outstanding Seq request without waiting for its timeout", async () => {
+async function withPendingSeqRequest(idleTimeoutMs, run) {
     const fakeSeq = http.createServer(() => {
         /* Deliberately leave the response pending. */
     });
@@ -147,7 +147,7 @@ test("idle expiry terminates an outstanding Seq request without waiting for its 
             SEQ_URL: `http://127.0.0.1:${address.port}`,
             SEQ_API_KEY: "test",
             SEQ_TIMEOUT_MS: "30000",
-            MCP_IDLE_TIMEOUT_MS: "1000",
+            MCP_IDLE_TIMEOUT_MS: String(idleTimeoutMs),
         },
         stdio: ["pipe", "pipe", "pipe"],
     });
@@ -168,13 +168,44 @@ test("idle expiry terminates an outstanding Seq request without waiting for its 
         child.stdin.write(
             `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "seq_starter_event_by_id", arguments: { id: "pending" } } })}\n`,
         );
-        await received;
-        assert.deepEqual(await childExit(child), { code: 0, signal: null });
+        const [, response] = await received;
+        await run(child, response);
     } finally {
         child.kill();
         fakeSeq.closeAllConnections();
         await new Promise((resolve) => fakeSeq.close(resolve));
     }
+}
+
+test("idle expiry terminates an outstanding Seq request without waiting for its timeout", async () => {
+    await withPendingSeqRequest(1000, async (child) => {
+        assert.deepEqual(await childExit(child), { code: 0, signal: null });
+    });
+});
+
+test("MCP request cancellation closes its upstream request and leaves the server running", async () => {
+    await withPendingSeqRequest(60_000, async (child, response) => {
+        const disconnected = once(response, "close", {
+            signal: AbortSignal.timeout(5000),
+        });
+        child.stdin.write(
+            `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 2 } })}\n`,
+        );
+        await disconnected;
+        assert.equal(child.exitCode, null);
+    });
+});
+
+test("closing MCP stdin cancels an outstanding Seq request and shuts down cleanly", async () => {
+    await withPendingSeqRequest(60_000, async (child, response) => {
+        const completion = Promise.all([
+            childExit(child),
+            once(response, "close", { signal: AbortSignal.timeout(5000) }),
+        ]);
+        child.stdin.end();
+        const [exit] = await completion;
+        assert.deepEqual(exit, { code: 0, signal: null });
+    });
 });
 
 test("TTL queries do not extend lifetime; keep alive and other requests reset it", async () => {

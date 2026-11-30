@@ -5,6 +5,21 @@ Standalone MCP server that gives AI agents controlled API access to a user-owned
 ## Official Seq API Docs
 
 - Official Seq HTTP API usage guide: [Using the HTTP API](https://datalust.co/docs/using-the-http-api)
+- Official Seq API route and permission table: [Server HTTP API](https://datalust.co/docs/server-http-api)
+- Official Seq OTLP log ingestion guide: [Logging from OpenTelemetry](https://datalust.co/docs/ingestion-with-opentelemetry)
+
+## Querying Seq vs. Sending OTLP
+
+This MCP server connects to the Seq HTTP API to discover resources and query stored
+events. Set `SEQ_URL` to the Seq HTTP/API base URL, such as `http://localhost:10150`;
+do not use a browser URL with a UI path, query, or `#` fragment. The configured Seq
+API key should have `Read` permission for the starter query tools.
+
+Applications that **send** OpenTelemetry logs use Seq's separate OTLP ingestion
+endpoints: HTTP/protobuf logs use `/ingest/otlp/v1/logs`; OTLP/gRPC uses the HTTPS
+Seq root and requires TLS plus HTTP/2 support. Seq does not currently support
+OTLP/HTTP JSON. These exporter settings do not configure this MCP server. See
+[Datalust's OTLP ingestion guide](https://datalust.co/docs/ingestion-with-opentelemetry).
 
 ## What This Service Assumes
 
@@ -99,6 +114,7 @@ Short examples:
 Detailed agent workflow guide:
 
 - [`docs/agent-workflows.md`](docs/agent-workflows.md)
+- [Per-tool call reference](docs/tool-reference.md): arguments, defaults, results, and tool selection guidance.
 
 ## Seq API Key Permissions
 
@@ -374,13 +390,42 @@ npm run validate:live-contract
 
 This command uses the current `SEQ_URL` and `SEQ_API_KEY` to compare live advertised routes against `src/route-catalog.ts` and to probe safe read-only endpoints for stale `404` entries.
 
-## Copy/Paste MCP Config (Codex and VS Code)
+## Register the Server in Your MCP Client
 
-Assumes the image already exists (`mcp/seq-otlp`).
+These examples use the local `mcp/seq-otlp:latest` image. For Seq published on
+Docker Desktop's host port `10150`, use `http://host.docker.internal:10150`.
+For another deployment, use its base URL as seen from inside the container.
+
+### Codex
+
+Make `SEQ_API_KEY` available in the environment that launches Codex. Add this
+entry to your [Codex MCP configuration](https://developers.openai.com/codex/mcp).
+
+```toml
+[mcp_servers.seq-otlp]
+command = "docker"
+args = ["run", "--rm", "-i", "-e", "SEQ_URL=http://host.docker.internal:10150", "-e", "SEQ_API_KEY", "mcp/seq-otlp:latest"]
+env_vars = ["SEQ_API_KEY"]
+```
+
+Use `/mcp` in the Codex terminal UI to see the active server.
+
+### VS Code
+
+In a [VS Code MCP configuration](https://code.visualstudio.com/docs/agent-customization/mcp-servers)
+using the `mcp.json` format, use an input prompt for the key.
 
 ```json
 {
-    "mcpServers": {
+    "inputs": [
+        {
+            "type": "promptString",
+            "id": "seqApiKey",
+            "description": "Seq API key with Read permission",
+            "password": true
+        }
+    ],
+    "servers": {
         "seq-otlp": {
             "type": "stdio",
             "command": "docker",
@@ -391,9 +436,10 @@ Assumes the image already exists (`mcp/seq-otlp`).
                 "-e",
                 "SEQ_URL=http://host.docker.internal:10150",
                 "-e",
-                "SEQ_API_KEY=<YOUR_SEQ_API_KEY>",
-                "mcp/seq-otlp"
-            ]
+                "SEQ_API_KEY",
+                "mcp/seq-otlp:latest"
+            ],
+            "env": { "SEQ_API_KEY": "${input:seqApiKey}" }
         }
     }
 }
@@ -426,30 +472,38 @@ Submission checklist for Docker MCP Registry:
 
 - `docs/docker-mcp-registry-submission.md`
 
-## MCP Client Integration Example
+To add the local definition to an existing [Docker MCP Toolkit profile](https://docs.docker.com/ai/mcp-catalog-and-toolkit/cli/),
+copy the manifest into [Docker Gateway's trusted catalog directory](https://github.com/docker/mcp-gateway/blob/main/docs/security.md).
+The build scripts already place it there as `seq-otlp.yaml`. To copy it
+manually, run the following from the repository root in PowerShell.
 
-Use a command-based MCP client entry that launches the container with stdin/stdout attached.
-
-```json
-{
-    "mcpServers": {
-        "seq-otlp": {
-            "type": "stdio",
-            "command": "docker",
-            "args": [
-                "run",
-                "--rm",
-                "-i",
-                "-e",
-                "SEQ_URL=https://seq.example.com",
-                "-e",
-                "SEQ_API_KEY=<YOUR_SEQ_API_KEY>",
-                "mcp/seq-otlp"
-            ]
-        }
-    }
-}
+```powershell
+$seqCatalogDir = Join-Path $env:USERPROFILE '.docker/mcp/catalogs'
+New-Item -ItemType Directory -Path $seqCatalogDir -Force | Out-Null
+Copy-Item -LiteralPath './catalog/docker-mcp-toolkit.yaml' -Destination (Join-Path $seqCatalogDir 'seq-otlp.yaml')
 ```
+
+Replace `my-profile` with your profile name. The `file://` path resolves from
+the trusted catalog directory.
+
+```sh
+docker mcp profile server add my-profile --server file://seq-otlp.yaml
+docker mcp profile server ls --filter profile=my-profile
+```
+
+Set the Seq base URL and API key in the server's Toolkit configuration and
+connect the AI client to that profile. The catalog advertises the 17 curated
+tools. A direct stdio connection also discovers generated route aliases for the
+routes enabled on the running server.
+
+### Verify Discovery
+
+Start a fresh connection in the client and check the tool list for
+`seq_agent_guide`, `seq_connection_test`, and `seq_starter_events_search`.
+Call `seq_agent_guide` to check that the client sees the usage guidance, then
+`seq_connection_test` to check upstream Seq access. To verify stored events,
+search with both UTC bounds and a small count. If the client still shows old
+descriptions after a rebuild, reconnect it or refresh its cached tool list.
 
 ## Security Notes
 

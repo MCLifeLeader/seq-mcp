@@ -13,6 +13,9 @@ Agents should use this order unless the user asks for a specific route:
 4. Use a `seq_starter_*` tool for common read workflows.
 5. Use `seq_api_catalog` before `seq_api_request` for advanced routes.
 
+See the [MCP Tool Reference](tool-reference.md) for every curated tool's arguments,
+defaults, results, and selection guidance.
+
 ## Common Tasks
 
 The server shuts down after 15 minutes without an MCP request by default
@@ -49,19 +52,26 @@ Recent errors:
 }
 ```
 
-Bounded aggregate query:
+Bounded aggregate query. Replace both example timestamps with the UTC bounds of
+the requested interval. Use an aggregate for a total rather than counting events
+in a capped search response.
 
 ```json
 {
     "tool": "seq_starter_data_query",
     "arguments": {
-        "q": "select count(*) as Count by ServiceName from stream group by ServiceName order by Count desc",
-        "fromDateUtc": "2026-05-11T00:00:00Z",
-        "toDateUtc": "2026-05-11T01:00:00Z",
+        "q": "select count(*) as Count from stream",
+        "fromDateUtc": "2026-11-29T19:00:00Z",
+        "toDateUtc": "2026-11-30T19:00:00Z",
         "count": 100
     }
 }
 ```
+
+For OTLP log correlation, use `@TraceId` or `@SpanId` in a Seq filter if the
+event carries that ID. Inspect a sample event before choosing a service filter:
+Seq stores OTLP resource attributes under `@Resource`, separate from the event's
+own properties. See [Datalust's OpenTelemetry log guide](https://datalust.co/docs/ingestion-with-opentelemetry).
 
 Advanced route call:
 
@@ -86,6 +96,13 @@ Advanced route call:
 - Prefer starter tools for read workflows.
 - Keep event and query counts at or below `500`.
 - Provide UTC time windows for broad searches.
+- For a specific interval, pass both `fromDateUtc` and `toDateUtc`. Event searches
+  and SQL queries default to the last hour; supplying only one boundary derives the
+  other within an hour. The Seq UI's `#/events?range=1d` fragment is not an MCP
+  argument and does not affect the server-side query.
+- `seq_starter_events_stream` captures only future arrivals after the WebSocket
+  handshake. It does not backfill stored events; use `seq_starter_events_search` for
+  history.
 - Use least-privilege Seq API keys.
 - Do not guess advanced paths; call `seq_api_catalog` first.
 - Treat `Project`, `Organization`, and `System` routes as elevated operations.

@@ -30,15 +30,20 @@ Use this checklist before opening a PR to `https://github.com/docker/mcp-registr
     - `config.env`/`config.secrets` placeholders are accurate.
 
 3. Verify `catalog/tools.json`.
-    - Tool list matches actual server behavior.
-    - `inputSchema` values are valid JSON schema.
-    - Representative public tools are present.
+    - Compare the curated tool names, descriptions, and input schemas with
+      `tools/list` over stdio. The runtime also advertises generated route aliases
+      according to its mutation setting.
+    - Check that the `initialize` response includes server instructions and that
+      `seq_agent_guide` explains explicit UTC bounds and when to use history,
+      aggregation, or live capture.
 
 4. Verify `catalog/docker-mcp-toolkit.yaml`.
     - Entry uses the pullable Docker image reference.
     - `SEQ_URL` is mapped as user configuration.
     - `SEQ_API_KEY` is mapped as a secret.
     - Raw README URL resolves without requiring GitHub HTML scraping.
+    - Follow the [client discovery check](../README.md#verify-discovery) after
+      connecting a client to the profile.
 
 5. Validate this repo build and contract.
     - `npm run check`

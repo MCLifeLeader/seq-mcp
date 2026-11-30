@@ -153,19 +153,20 @@ Health check behavior:
 
 ## Local Run (Node)
 
-Use Node.js v24.21.0 LTS and npm 12.2.0 (see `.nvmrc` and `package.json`).
+Use Node.js v26.13.1 LTS and npm 12.2.3 (see `.nvmrc` and `package.json`).
 Install the pinned npm version after selecting Node.js:
 
 ```bash
-npm install --global npm@12.2.0
+npm install --global npm@12.2.3
 npm ci
 npm run build
 npm test
 npm audit
 ```
 
-The Docker build and CI use the same npm version. Both Docker stages pin the
-Node.js 24.21.0 / Alpine 3.24 image by digest for reproducible builds.
+The Docker build and CI use the same npm version. The build and runtime stages
+share a digest-pinned Node.js 26.13.1 / Alpine 3.24 base that applies available
+Alpine package updates when the base layer is rebuilt.
 
 Windows PowerShell:
 

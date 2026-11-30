@@ -206,7 +206,7 @@ tools:
             optional: true
           - name: body
             type: "object | array | string | number | boolean | null"
-            desc: JSON-compatible payload for routes that accept a body. Use a string for a raw non-JSON payload.
+            desc: JSON-compatible payload for routes that accept a body. To send raw text, supply a string and set contentType to a non-JSON media type such as text/plain.
             optional: true
           - name: contentType
             type: string

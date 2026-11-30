@@ -143,7 +143,7 @@ const querySchema = stringRecordSchema.describe(
     `Seq query parameters as strings, for example { count: '25', render: 'true' }. Up to ${MAX_QUERY_ENTRIES} entries. Supply route-specific time and count limits when available.`,
 );
 const bodySchema = genericJsonSchema.describe(
-    "JSON-compatible payload for routes that accept a body. Use a string for a raw non-JSON payload.",
+    "JSON-compatible payload for routes that accept a body. To send raw text, supply a string and set contentType to a non-JSON media type such as text/plain.",
 );
 const contentTypeSchema = z
     .string()
@@ -668,7 +668,7 @@ const AGENT_GUIDE = Object.freeze({
     queryWindow:
         "Event search and data queries default to the last hour. Supply ISO 8601 UTC bounds for the incident window, with an inclusive start, exclusive end, and a maximum span of seven days.",
     resultHandling:
-        "Tool payloads are JSON in MCP text content. If a payload contains truncated: true, retry with a narrower filter or range, a lower count, or a shorter stream wait. Check isError and any remediation on failures.",
+        "Tool payloads are JSON in MCP text content. If a historical query returns truncated: true, narrow the filter or time range, or lower the count. Each live capture sees only new arrivals. To look for stored events from a truncated live capture, search using the capture's approximate UTC bounds. Check isError and any remediation on failures.",
     examples: [
         {
             task: "Find recent errors",

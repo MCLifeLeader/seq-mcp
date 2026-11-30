@@ -34,12 +34,16 @@ server. Tool calls access only the Seq instance configured by `SEQ_URL` and
 
 ## Explore or call the Seq HTTP API
 
-| Tool                 | Arguments                                                                                                             | Use and behavior                                                                                                                                                                                                                                                                                                                   |
-| -------------------- | --------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `seq_api_catalog`    | `method`, `permission`, `search`, `includeNotes` (optional filters); `offset` (default 0); `limit` (1–50, default 25) | Search the server's official route catalog before using an advanced endpoint. Results include method, permission, and whether the route is enabled. Pass returned `nextOffset` as `offset` to continue.                                                                                                                            |
-| `seq_api_live_links` | `sourceFilter` (optional)                                                                                             | Discover live `name -> route` links from the configured Seq instance. Use when an API response contains related-resource links that need resolving.                                                                                                                                                                                |
-| `seq_api_request`    | `method` and `path` (required exact catalog route template); optional `pathParams`, `query`, `body`, `contentType`    | Call a cataloged route when no focused starter tool fits. Use `seq_api_catalog` first; supply path parameters separately and query values as strings. Read-only routes are available by default. Mutating routes require server-side `SEQ_ALLOW_MUTATIONS=true` and the API key's Seq permissions.                                 |
-| `seq_<verb>_<route>` | Route-specific parameters                                                                                             | Generated aliases for enabled official route/method pairs. Prefer starter tools for common reads; consult `seq_api_catalog` for route permissions and use the generic request tool when the alias or its schema is unclear. Alias availability depends on server configuration and is not listed in the curated drop-in manifests. |
+| Tool                 | Arguments                                                                                                             | Use and behavior                                                                                                                                                                                                                                                                                   |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `seq_api_catalog`    | `method`, `permission`, `search`, `includeNotes` (optional filters); `offset` (default 0); `limit` (1–50, default 25) | Search the server's official route catalog before using an advanced endpoint. Results include method, permission, and whether the route is enabled. Pass returned `nextOffset` as `offset` to continue.                                                                                            |
+| `seq_api_live_links` | `sourceFilter` (optional)                                                                                             | Discover live `name -> route` links from the configured Seq instance. Use when an API response contains related-resource links that need resolving.                                                                                                                                                |
+| `seq_api_request`    | `method` and `path` (required exact catalog route template); optional `pathParams`, `query`, `body`, `contentType`    | Call a cataloged route when no focused starter tool fits. Use `seq_api_catalog` first; supply path parameters separately and query values as strings. Read-only routes are available by default. Mutating routes require server-side `SEQ_ALLOW_MUTATIONS=true` and the API key's Seq permissions. |
+| `seq_<verb>_<route>` | Optional `pathParams`, `query`, `body`, `contentType`                                                                 | Generated aliases fix the method and route. Supply values supported by that route. Alias availability depends on server configuration.                                                                                                                                                             |
+
+For a raw request body, pass a string as `body` and set `contentType` to the
+non-JSON media type required by the route. The default `application/json`
+serializes the string as a JSON value.
 
 ## Server lifetime
 
@@ -58,8 +62,10 @@ server. Tool calls access only the Seq instance configured by `SEQ_URL` and
 4. If a stored search is empty, check the time interval, filter, signal, and API key's
    visible data before treating it as an outage. For new arrivals, use the stream tool;
    it does not backfill history.
-5. Keep counts bounded. If an output reports truncation, narrow the time range/filter
-   or query a smaller page/window.
+5. Keep counts bounded. If a historical result reports truncation, narrow the
+   interval or filter, or reduce the count. A second live capture observes new
+   arrivals. To recover stored events from the original capture, search with both
+   UTC bounds for that interval.
 
 For advanced routes, inspect `seq_api_catalog` and the official [Seq HTTP API
 endpoint table](https://datalust.co/docs/server-http-api). Configure `SEQ_URL` with

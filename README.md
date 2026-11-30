@@ -473,10 +473,21 @@ Submission checklist for Docker MCP Registry:
 - `docs/docker-mcp-registry-submission.md`
 
 To add the local definition to an existing [Docker MCP Toolkit profile](https://docs.docker.com/ai/mcp-catalog-and-toolkit/cli/),
-run this from the repository root.
+copy the manifest into [Docker Gateway's trusted catalog directory](https://github.com/docker/mcp-gateway/blob/main/docs/security.md).
+The build scripts already place it there as `seq-otlp.yaml`. To copy it
+manually, run the following from the repository root in PowerShell.
+
+```powershell
+$seqCatalogDir = Join-Path $env:USERPROFILE '.docker/mcp/catalogs'
+New-Item -ItemType Directory -Path $seqCatalogDir -Force | Out-Null
+Copy-Item -LiteralPath './catalog/docker-mcp-toolkit.yaml' -Destination (Join-Path $seqCatalogDir 'seq-otlp.yaml')
+```
+
+Replace `my-profile` with your profile name. The `file://` path resolves from
+the trusted catalog directory.
 
 ```sh
-docker mcp profile server add my-profile --server file://./catalog/docker-mcp-toolkit.yaml
+docker mcp profile server add my-profile --server file://seq-otlp.yaml
 docker mcp profile server ls --filter profile=my-profile
 ```
 

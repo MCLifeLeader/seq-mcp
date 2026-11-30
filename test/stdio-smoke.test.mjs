@@ -645,7 +645,7 @@ test("seq_api_live_links follows relative resource links on the configured Seq h
     }
 });
 
-test("stdio MCP server advertises agent-friendly tool descriptions", async () => {
+test("stdio MCP discovery explains tool selection and query bounds", async () => {
     const fakeSeq = await startFakeSeqServer();
 
     try {
@@ -655,6 +655,24 @@ test("stdio MCP server advertises agent-friendly tool descriptions", async () =>
                 SEQ_API_KEY: "test-api-key",
             },
             async (client) => {
+                const instructions = client.getInstructions() ?? "";
+                assert.match(
+                    instructions,
+                    /seq_starter_events_search.*historical/i,
+                );
+                assert.match(
+                    instructions,
+                    /seq_starter_data_query.*aggregation/i,
+                );
+                assert.match(
+                    instructions,
+                    /seq_starter_events_stream.*newly arriving/i,
+                );
+                assert.match(instructions, /fromDateUtc.*inclusive/i);
+                assert.match(instructions, /toDateUtc.*exclusive/i);
+                assert.match(instructions, /seven days/i);
+                assert.match(instructions, /last hour/i);
+
                 const tools = await client.listTools();
                 const byName = new Map(
                     tools.tools.map((tool) => [tool.name, tool]),
@@ -662,19 +680,19 @@ test("stdio MCP server advertises agent-friendly tool descriptions", async () =>
 
                 assert.match(
                     byName.get("seq_agent_guide")?.description ?? "",
-                    /recommended workflows/i,
+                    /tool selection/i,
                 );
                 assert.match(
                     byName.get("seq_starter_events_search")?.description ?? "",
-                    /Search Seq events/i,
+                    /historical.*events/i,
                 );
                 assert.match(
                     byName.get("seq_api_request")?.description ?? "",
-                    /seq_api_catalog to find enabled routes/i,
+                    /seq_api_catalog.*enabled routes/i,
                 );
                 assert.match(
                     byName.get("seq_get_api_events")?.description ?? "",
-                    /Direct Seq GET route alias/i,
+                    /GET.*api\/events/i,
                 );
 
                 const eventsSearchProperties =
@@ -686,7 +704,11 @@ test("stdio MCP server advertises agent-friendly tool descriptions", async () =>
                 );
                 assert.match(
                     eventsSearchProperties.fromDateUtc.description,
-                    /UTC start time/i,
+                    /inclusive.*UTC start/i,
+                );
+                assert.match(
+                    eventsSearchProperties.toDateUtc.description,
+                    /exclusive.*UTC end/i,
                 );
 
                 const apiRequestProperties =
@@ -694,11 +716,15 @@ test("stdio MCP server advertises agent-friendly tool descriptions", async () =>
                     {};
                 assert.match(
                     apiRequestProperties.path.description,
-                    /Official Seq route template/i,
+                    /route template.*seq_api_catalog/i,
                 );
                 assert.match(
                     apiRequestProperties.pathParams.description,
-                    /route template placeholders/i,
+                    /placeholder/i,
+                );
+                assert.match(
+                    apiRequestProperties.body.description,
+                    /string.*contentType.*non-JSON/i,
                 );
             },
         );
@@ -737,6 +763,14 @@ test("seq_agent_guide returns process guidance and examples", async () => {
                     payload.starterTools.includes("seq_starter_events_search"),
                 );
                 assert.equal(payload.safetyLimits.maxEventOrQueryCount, 500);
+                assert.match(
+                    payload.resultHandling,
+                    /live capture.*new arrivals/i,
+                );
+                assert.match(
+                    payload.resultHandling,
+                    /stored events.*capture.*UTC bounds/i,
+                );
                 assert.equal(
                     payload.examples[0].tool,
                     "seq_starter_events_search",

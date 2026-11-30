@@ -331,7 +331,7 @@
         },
         "body": {
           "type": ["object", "array", "string", "number", "boolean", "null"],
-          "description": "JSON-compatible payload for routes that accept a body. Use a string for a raw non-JSON payload."
+          "description": "JSON-compatible payload for routes that accept a body. To send raw text, supply a string and set contentType to a non-JSON media type such as text/plain."
         },
         "contentType": {
           "type": "string",

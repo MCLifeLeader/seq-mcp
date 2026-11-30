@@ -12,7 +12,7 @@ meta:
         - troubleshooting
 about:
     title: Seq OTLP MCP Server
-    description: Agent-friendly MCP server for querying Datalust Seq logs, OpenTelemetry data, diagnostics, signals, dashboards, alerts, and official Seq API routes with bounded requests.
+    description: Query Datalust Seq logs and OpenTelemetry events, aggregate historical data, capture live events, and discover official Seq API routes. Start with seq_agent_guide for tool selection.
     icon: https://raw.githubusercontent.com/MCLifeLeader/seq-mcp/main/assets/seq-otlp-icon.svg
 source:
     type: github
@@ -41,7 +41,7 @@ config:
                     description: Enable cataloged operations that can change Seq state.
             required:
                 - seq_url
-    description: Configure connection settings for the target Seq instance. Agents should begin with seq_agent_guide, seq_connection_test, and seq_starter_overview before using advanced API routes.
+    description: Set the target Seq URL and API key. Use seq_connection_test to verify access and seq_starter_overview to inspect the instance. Use seq_api_catalog to find enabled routes for advanced calls.
     env:
         - name: MCP_IDLE_TIMEOUT_MS
           description: Automatic shutdown interval in milliseconds.

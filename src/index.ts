@@ -30,26 +30,36 @@ import {
 let config: ServerConfig | undefined;
 let seq: SeqClient | undefined;
 
-const server = new McpServer({
-    name: "mcp-seq-otlp",
-    version: "0.4.1",
-    description:
-        "Agent-friendly MCP server for bounded Datalust Seq log, OpenTelemetry, diagnostics, and official API access.",
-});
+const server = new McpServer(
+    {
+        name: "mcp-seq-otlp",
+        version: "0.4.1",
+        description:
+            "Query Datalust Seq logs and OpenTelemetry events, aggregate historical data, capture live events, and discover official Seq API routes. Start with seq_agent_guide for tool selection.",
+    },
+    {
+        instructions: [
+            "Use seq_agent_guide for examples and seq_connection_test when connection or access is unknown.",
+            "Use seq_starter_events_search for historical events, seq_starter_data_query for aggregation, and seq_starter_events_stream for newly arriving events.",
+            "For a known incident window, supply both fromDateUtc (inclusive) and toDateUtc (exclusive) as ISO 8601 UTC timestamps. The start must precede the end by at most seven days. Omit both to use the last hour.",
+            "For advanced calls, use seq_api_catalog to find an enabled route before invoking seq_api_request.",
+        ].join(" "),
+    },
+);
 
 let shutdownPromise: Promise<void> | undefined;
 let idleLifetime: IdleLifetime | undefined;
 
 server.tool(
     "seq_server_ttl",
-    "Report idleTimeoutMs and remainingMs until automatic shutdown. This query does not reset the idle timer.",
+    "Check how long the MCP server can remain idle before shutdown. Returns idleTimeoutMs and remainingMs without resetting the timer.",
     {},
     async () => okResult(idleLifetime!.status()),
 );
 
 server.tool(
     "seq_server_keep_alive",
-    "Reset the server idle timer to the configured timeout and report idleTimeoutMs and remainingMs. Does not contact Seq.",
+    "Extend the MCP server idle lifetime without contacting Seq. Resets the timer to the configured timeout and returns idleTimeoutMs and remainingMs.",
     {},
     async () => {
         idleLifetime!.reset();
@@ -82,13 +92,35 @@ interface ToolResult {
 }
 
 const constrainedStringSchema = z.string().min(1).max(MAX_STRING_VALUE_LENGTH);
+const queryWindowSchema = {
+    fromDateUtc: z
+        .string()
+        .optional()
+        .describe(
+            "Inclusive ISO 8601 UTC start (Z or +00:00). Defaults to one hour before the effective end. The start must precede the end by at most seven days.",
+        ),
+    toDateUtc: z
+        .string()
+        .optional()
+        .describe(
+            "Exclusive ISO 8601 UTC end (Z or +00:00). Defaults to the earlier of now and one hour after the supplied start, or now if no start is supplied.",
+        ),
+};
+const renderMessageSchema = z
+    .boolean()
+    .default(false)
+    .describe(
+        "Set true to request rendered event message text. Default false.",
+    );
 const eventStreamInputSchema = z.strictObject({
     filter: constrainedStringSchema
         .optional()
-        .describe("Optional Seq filter expression for streamed events."),
+        .describe(
+            "Seq filter expression applied to live events, for example @Level = 'Error'. Use the level spelling present in Seq.",
+        ),
     signal: constrainedStringSchema
         .optional()
-        .describe("Optional Seq signal id/name to scope streamed events."),
+        .describe("Seq signal ID or name to scope live events."),
     wait: z
         .number()
         .int()
@@ -96,25 +128,22 @@ const eventStreamInputSchema = z.strictObject({
         .max(MAX_STREAM_WAIT_SECONDS)
         .default(DEFAULT_STREAM_WAIT_SECONDS)
         .describe(
-            `Seconds to collect events after connecting, from 0 to ${MAX_STREAM_WAIT_SECONDS}. Zero only checks the connection. Default ${DEFAULT_STREAM_WAIT_SECONDS}.`,
+            `Whole seconds to collect events after the WebSocket opens, from 0 to ${MAX_STREAM_WAIT_SECONDS}. Default ${DEFAULT_STREAM_WAIT_SECONDS}. Set 0 for a handshake check that returns an empty events array.`,
         ),
-    render: z
-        .boolean()
-        .default(false)
-        .describe("When true, ask Seq to include rendered event messages."),
+    render: renderMessageSchema,
 });
 const stringRecordSchema = z
     .record(z.string().min(1).max(100), constrainedStringSchema)
     .optional();
 const genericJsonSchema = z.unknown().optional();
 const pathParamsSchema = stringRecordSchema.describe(
-    "Named values for route template placeholders, for example { id: 'event-123' } for api/events/{id}. Values are URL-encoded by the server.",
+    `String values for named path placeholders, for example { id: 'event-123' } for api/events/{id}. Supply every placeholder. Values are URL-encoded. Up to ${MAX_PATH_PARAM_ENTRIES} entries.`,
 );
 const querySchema = stringRecordSchema.describe(
-    "Seq query string parameters as string values. Keep filters/time ranges/counts bounded; use the starter tools for common query shapes.",
+    `Seq query parameters as strings, for example { count: '25', render: 'true' }. Up to ${MAX_QUERY_ENTRIES} entries. Supply route-specific time and count limits when available.`,
 );
 const bodySchema = genericJsonSchema.describe(
-    "JSON-compatible request body for routes that accept one. Omit for GET routes unless the Seq API route explicitly documents a body.",
+    "JSON-compatible payload for routes that accept a body. Use a string for a raw non-JSON payload.",
 );
 const contentTypeSchema = z
     .string()
@@ -125,7 +154,7 @@ const contentTypeSchema = z
     })
     .optional()
     .describe(
-        "Request Content-Type. Defaults to application/json when body is supplied.",
+        "Request Content-Type for the supplied body. Defaults to application/json. Use a single-line value of up to 128 characters.",
     );
 
 function getConfig(): ServerConfig {
@@ -616,6 +645,7 @@ const AGENT_GUIDE = Object.freeze({
         "Use seq_starter_overview to learn the current user, diagnostics status, signals, and workspaces.",
         "Use seq_starter_events_search for log/event retrieval by Seq filter, signal, count, and UTC time range.",
         "Use seq_starter_data_query for Seq SQL-style q queries and aggregations.",
+        "Use seq_starter_events_stream when you expect new events to arrive during a short live capture.",
         "Use seq_api_catalog to find an enabled route template before seq_api_request. Continue with nextOffset when present.",
         "Use seq_api_request only with enabled routes and explicit method/path/pathParams/query/body values.",
     ],
@@ -625,14 +655,20 @@ const AGENT_GUIDE = Object.freeze({
         troubleshooting:
             "seq_connection_test, then seq_starter_overview, then seq_starter_events_search.",
         eventSearch:
-            "seq_starter_events_search for recent events; seq_starter_event_by_id when an event id is already known.",
+            "Use seq_starter_events_search for historical events and seq_starter_event_by_id for a known event ID.",
         aggregation:
-            "seq_starter_data_query with q, count, and optional UTC time range.",
+            "Use seq_starter_data_query for SQL-style projection and aggregation. The count caps returned rows across all time slices and series.",
+        liveCapture:
+            "Use seq_starter_events_stream for events arriving after the WebSocket opens. One call returns up to 100 events after the wait, at the cap, or on a clean close. An empty array is a valid result.",
         routeDiscovery:
             "seq_api_catalog for documented routes; seq_api_live_links for routes advertised by the target Seq instance.",
         advancedApi:
             "seq_api_request for official cataloged routes; generated seq_<verb>_<route> tools are direct route aliases.",
     },
+    queryWindow:
+        "Event search and data queries default to the last hour. Supply ISO 8601 UTC bounds for the incident window, with an inclusive start, exclusive end, and a maximum span of seven days.",
+    resultHandling:
+        "Tool payloads are JSON in MCP text content. If a payload contains truncated: true, retry with a narrower filter or range, a lower count, or a shorter stream wait. Check isError and any remediation on failures.",
     examples: [
         {
             task: "Find recent errors",
@@ -644,10 +680,10 @@ const AGENT_GUIDE = Object.freeze({
             },
         },
         {
-            task: "Count events by service over a time range",
+            task: "Count events over a time range",
             tool: "seq_starter_data_query",
             arguments: {
-                q: "select count(*) as Count by ServiceName from stream group by ServiceName order by Count desc",
+                q: "select count(*) as Count from stream",
                 fromDateUtc: "2026-05-11T00:00:00Z",
                 toDateUtc: "2026-05-11T01:00:00Z",
                 count: 100,
@@ -680,7 +716,7 @@ const AGENT_GUIDE = Object.freeze({
 
 server.tool(
     "seq_agent_guide",
-    "Return concise guidance that tells AI agents how to choose Seq MCP tools, recommended workflows, example calls, and safety limits.",
+    "Start here for Seq MCP tool selection, example calls, query limits, and response handling. Returns guidance without contacting Seq.",
     {},
     async () => {
         return okResult({
@@ -698,7 +734,7 @@ server.tool(
 
 server.tool(
     "seq_starter_overview",
-    "Run a safe read-only overview: API root, current user, diagnostics status, shared/personal signals, and shared/personal workspaces.",
+    "Inspect the Seq API root, current user, diagnostics status, and visible shared and personal signals and workspaces. An unavailable section includes its own reason.",
     {},
     async (_, { signal }) => {
         return withGracefulErrors("seq_starter_overview", async () => {
@@ -739,16 +775,16 @@ server.tool(
 
 server.tool(
     "seq_starter_events_search",
-    "Search Seq events with a bounded count, optional Seq filter, signal id/name, UTC time window, and rendered message output.",
+    "Retrieve historical Seq events with an optional Seq filter and signal. Defaults to 50 events from the last hour. Use an explicit UTC interval of up to seven days for a known incident.",
     {
         filter: constrainedStringSchema
             .optional()
             .describe(
-                "Seq filter expression, for example @Level = 'Error' or RequestPath like '/api%'. Common @Level aliases are expanded.",
+                "Seq filter expression, for example @Level = 'Error' or RequestPath like '/api%'. Quoted @Level equality checks expand common severity aliases.",
             ),
         signal: constrainedStringSchema
             .optional()
-            .describe("Optional Seq signal id/name to scope the event search."),
+            .describe("Seq signal ID or name to scope the event search."),
         count: z
             .number()
             .int()
@@ -757,23 +793,8 @@ server.tool(
             .optional()
             .default(50)
             .describe("Maximum events to return, from 1 to 500. Default 50."),
-        fromDateUtc: z
-            .string()
-            .optional()
-            .describe(
-                "Inclusive ISO 8601 UTC start time. The default window is one hour and the maximum is seven days.",
-            ),
-        toDateUtc: z
-            .string()
-            .optional()
-            .describe(
-                "Exclusive ISO 8601 UTC end time. Omit both bounds to search the last hour.",
-            ),
-        render: z
-            .boolean()
-            .optional()
-            .default(false)
-            .describe("When true, ask Seq to include rendered event messages."),
+        ...queryWindowSchema,
+        render: renderMessageSchema,
     },
     async (
         { filter, signal, count, fromDateUtc, toDateUtc, render },
@@ -804,16 +825,12 @@ server.tool(
 
 server.tool(
     "seq_starter_event_by_id",
-    "Fetch one Seq event by event id, optionally including rendered message text.",
+    "Fetch the full Seq event for a known event ID. Set render to true to include rendered message text.",
     {
-        id: constrainedStringSchema.describe("Seq event id."),
-        render: z
-            .boolean()
-            .optional()
-            .default(false)
-            .describe(
-                "When true, ask Seq to include rendered event message text.",
-            ),
+        id: constrainedStringSchema.describe(
+            "Seq event ID from an event search or capture.",
+        ),
+        render: renderMessageSchema,
     },
     async ({ id, render }, { signal }) => {
         const route = findCatalogEntry("GET", "api/events/{id}");
@@ -831,26 +848,15 @@ server.tool(
 
 server.tool(
     "seq_starter_data_query",
-    "Run a bounded Seq data query using the q language for aggregation, projection, and analysis.",
+    "Run a SQL-style Seq q query to count, group, or project historical events. Defaults to the last hour and up to 100 returned rows. RowsTruncated is true when the row cap is applied.",
     {
         q: constrainedStringSchema.describe(
             "Seq q query, up to 2,048 characters, for example select count(*) as Count from stream.",
         ),
         signalId: constrainedStringSchema
             .optional()
-            .describe("Optional signal id to scope the query."),
-        fromDateUtc: z
-            .string()
-            .optional()
-            .describe(
-                "Inclusive ISO 8601 UTC start time. The default window is one hour and the maximum is seven days.",
-            ),
-        toDateUtc: z
-            .string()
-            .optional()
-            .describe(
-                "Exclusive ISO 8601 UTC end time. Omit both bounds to query the last hour.",
-            ),
+            .describe("Seq signal ID to scope the query."),
+        ...queryWindowSchema,
         count: z
             .number()
             .int()
@@ -859,14 +865,14 @@ server.tool(
             .optional()
             .default(100)
             .describe(
-                "Maximum SQL rows returned to the client across all time slices and series, from 1 to 500. Default 100.",
+                "Maximum rows returned across flat results, time slices, and series, from 1 to 500. Default 100. This cap is applied after Seq runs the query.",
             ),
         usePost: z
             .boolean()
             .optional()
             .default(false)
             .describe(
-                "Use POST instead of GET. Both send q as a query parameter.",
+                "Set true to use POST for the read-only query. Default false uses GET. Both send q as a query parameter.",
             ),
     },
     async (
@@ -908,7 +914,7 @@ server.tool(
 
 server.tool(
     "seq_starter_signals_list",
-    "List shared and personal Seq signals visible to the configured API key.",
+    "List visible shared and personal Seq signals. Use an ID to scope a data query, or an ID or name to scope an event search or live capture.",
     {},
     async (_, { signal }) => {
         const route = findCatalogEntry("GET", "api/signals");
@@ -922,9 +928,9 @@ server.tool(
 
 server.tool(
     "seq_starter_signal_by_id",
-    "Fetch one Seq signal by id.",
+    "Fetch a Seq signal definition when you know its ID. Use seq_starter_signals_list to find IDs.",
     {
-        id: constrainedStringSchema.describe("Seq signal id."),
+        id: constrainedStringSchema.describe("Seq signal ID."),
     },
     async ({ id }, { signal }) => {
         const route = findCatalogEntry("GET", "api/signals/{id}");
@@ -969,7 +975,7 @@ server.tool(
 
 server.tool(
     "seq_starter_events_stream",
-    `Collect up to ${MAX_STREAM_EVENTS} new Seq events over WebSocket with optional filter and signal scope.`,
+    `Capture up to ${MAX_STREAM_EVENTS} new Seq events over WebSocket in one call. Returns an events array when the wait ends, the cap is reached, or the stream closes cleanly. Use seq_starter_events_search for historical events.`,
     eventStreamInputSchema.shape,
     async (options, { signal }) =>
         withGracefulErrors(
@@ -981,7 +987,7 @@ server.tool(
 
 server.tool(
     "seq_starter_help",
-    "List common starter tools and the recommended process for AI agents using this Seq MCP server.",
+    "List the starter tools with workflow guidance and example calls. Returns guidance without contacting Seq.",
     {},
     async () => {
         return okResult({
@@ -996,13 +1002,15 @@ server.tool(
 
 server.tool(
     "seq_connection_test",
-    "Check Seq reachability, health, and whether Seq authentication verifies the API key has diagnostics read access.",
+    "Diagnose Seq reachability, health, and API-key access before querying. Inspect authentication.status and authentication.readAccess even when Seq is reachable. Failed probes or unverified authentication set isError.",
     {
         includeApiInfo: z
             .boolean()
             .optional()
             .default(true)
-            .describe("When true, also fetch the Seq API root document."),
+            .describe(
+                "Fetch the Seq API root document as an additional probe. Default true.",
+            ),
     },
     async ({ includeApiInfo }, { signal }) => {
         const { result, isError } = await runConnectionTest(
@@ -1016,17 +1024,17 @@ server.tool(
 
 server.tool(
     "seq_api_catalog",
-    "Search the official Seq route catalog by method, permission, or text. Use nextOffset to request another page.",
+    "Search documented Seq routes by method, permission, or text. Entries include an enabled flag for the current mutation policy. Pass nextOffset as offset with the same filters to continue until nextOffset is null.",
     {
         method: z
             .enum(["GET", "POST", "PUT", "PATCH", "DELETE"])
             .optional()
-            .describe("Optional HTTP method filter."),
+            .describe("Exact HTTP method filter."),
         permission: z
             .string()
             .optional()
             .describe(
-                "Optional Seq permission filter such as Public, Read, Write, Project, Organization, or System.",
+                "Case-insensitive exact Seq permission label, for example Public, Read, or System.",
             ),
         search: z
             .string()
@@ -1038,7 +1046,7 @@ server.tool(
             .boolean()
             .optional()
             .default(false)
-            .describe("When true, include notes from the route catalog."),
+            .describe("Include catalog notes in results. Default false."),
         offset: z
             .number()
             .int()
@@ -1046,7 +1054,7 @@ server.tool(
             .max(Number.MAX_SAFE_INTEGER)
             .default(0)
             .describe(
-                "Start position in the filtered catalog. Use nextOffset from the previous page.",
+                "Start position in the filtered catalog. Default 0. For subsequent pages, use nextOffset from the previous result.",
             ),
         limit: z
             .number()
@@ -1054,7 +1062,9 @@ server.tool(
             .min(1)
             .max(50)
             .default(25)
-            .describe("Maximum entries per page, from 1 to 50. Default 25."),
+            .describe(
+                "Maximum entries per page, from 1 to 50. Default 25. The output size limit may shorten a page.",
+            ),
     },
     async ({ method, permission, search, includeNotes, offset, limit }) => {
         const { seqAllowMutations } = getConfig();
@@ -1095,13 +1105,13 @@ server.tool(
 
 server.tool(
     "seq_api_live_links",
-    "Discover route links advertised by the connected Seq instance, useful for comparing live routes with the static catalog.",
+    `Inspect links advertised by this Seq instance's API root and accessible resource documents. Discovery stops at ${MAX_DISCOVERED_LINKS} links before filtering. Use seq_api_catalog for the supported invocation templates.`,
     {
         sourceFilter: z
             .string()
             .optional()
             .describe(
-                "Optional case-insensitive source route filter, for example api/events/resources.",
+                "Case-insensitive substring of the link's source route, for example api/events/resources.",
             ),
     },
     async ({ sourceFilter }, { signal }) => {
@@ -1125,7 +1135,7 @@ server.tool(
 
 server.tool(
     "seq_api_request",
-    "Execute an advanced Seq API request against an official cataloged route template. Use seq_api_catalog to find enabled routes.",
+    "Call a documented Seq route when the starter tools do not cover the task. Use seq_api_catalog to find enabled routes and required permissions. Returns route metadata and the Seq response. State-changing routes require server opt-in.",
     {
         method: z
             .enum(["GET", "POST", "PUT", "PATCH", "DELETE"])
@@ -1135,7 +1145,7 @@ server.tool(
             .min(1)
             .max(MAX_ROUTE_TEMPLATE_LENGTH)
             .describe(
-                "Official Seq route template from seq_api_catalog, for example api/events/{id}. Do not include a leading slash.",
+                "Exact route template from seq_api_catalog, for example api/events/{id}. Copy it without a leading slash and pass placeholder values in pathParams.",
             ),
         pathParams: pathParamsSchema,
         query: querySchema,
@@ -1244,9 +1254,13 @@ function registerCatalogAliases(allowMutations: boolean): void {
         }
         seenToolNames.add(toolName);
 
+        const streamGuidance =
+            entry.method === "GET" && entry.path === EVENT_STREAM_PATH
+                ? ` Captures up to ${MAX_STREAM_EVENTS} newly arriving events via WebSocket. Use query.filter, query.signal, query.wait (0–${MAX_STREAM_WAIT_SECONDS} seconds, default ${DEFAULT_STREAM_WAIT_SECONDS}), or query.render ('true' or 'false'). Pass query values as strings and omit body and contentType.`
+                : "";
         server.tool(
             toolName,
-            `Direct Seq ${entry.method} route alias for '${entry.path}'. Permission: ${entry.permission || "unknown"}.${entry.additional ? ` ${entry.additional}` : ""}`,
+            `Direct Seq ${entry.method} route alias for '${entry.path}'. Permission: ${entry.permission || "unknown"}.${entry.additional ? ` ${entry.additional}` : ""}${streamGuidance}`,
             {
                 pathParams: pathParamsSchema,
                 query: querySchema,

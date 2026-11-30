@@ -37,13 +37,22 @@ export class SeqHttpError extends Error {
 export class SeqNetworkError extends Error {
     public readonly endpoint: string;
     public readonly cause: unknown;
+    public readonly kind: "network" | "cancelled" | "timeout" | "redirect";
+    public readonly httpStatus?: number;
 
-    public constructor(endpoint: string, cause: unknown) {
+    public constructor(
+        endpoint: string,
+        cause: unknown,
+        kind: SeqNetworkError["kind"] = "network",
+        httpStatus?: number,
+    ) {
         const message = cause instanceof Error ? cause.message : String(cause);
         super(`Seq network request failed for ${endpoint}: ${message}`);
         this.name = "SeqNetworkError";
         this.endpoint = endpoint;
         this.cause = cause;
+        this.kind = kind;
+        this.httpStatus = httpStatus;
     }
 }
 
@@ -59,21 +68,24 @@ export class SeqRequestValidationError extends Error {
 
 export class SeqResponseTooLargeError extends Error {
     public readonly endpoint: string;
-    public readonly responseBytes: number;
+    public readonly responseBytes: number | undefined;
     public readonly maxResponseBytes: number;
+    public readonly httpStatus?: number;
 
     public constructor(
         endpoint: string,
-        responseBytes: number,
+        responseBytes: number | undefined,
         maxResponseBytes: number,
+        httpStatus?: number,
     ) {
         super(
-            `Seq response exceeded ${maxResponseBytes} bytes for ${endpoint} (${responseBytes} bytes).`,
+            `Seq response exceeded ${maxResponseBytes} bytes for ${endpoint}${responseBytes === undefined ? "" : ` (${responseBytes} bytes)`}.`,
         );
         this.name = "SeqResponseTooLargeError";
         this.endpoint = endpoint;
         this.responseBytes = responseBytes;
         this.maxResponseBytes = maxResponseBytes;
+        this.httpStatus = httpStatus;
     }
 }
 
@@ -249,6 +261,7 @@ export class SeqClient {
         const signal = options.signal
             ? AbortSignal.any([controller.signal, options.signal])
             : controller.signal;
+        let httpStatus: number | undefined;
 
         try {
             signal.throwIfAborted();
@@ -282,6 +295,7 @@ export class SeqClient {
                 redirect: "manual",
                 signal,
             });
+            httpStatus = response.status;
 
             if (
                 response.status >= 300 &&
@@ -292,6 +306,8 @@ export class SeqClient {
                 throw new SeqNetworkError(
                     endpoint.pathname,
                     "Seq redirected the request. Configure SEQ_URL with the final destination.",
+                    "redirect",
+                    httpStatus,
                 );
             }
 
@@ -307,6 +323,7 @@ export class SeqClient {
                         endpoint.pathname,
                         parsedContentLength,
                         this.maxResponseBytes,
+                        httpStatus,
                     );
                 }
             }
@@ -350,6 +367,8 @@ export class SeqClient {
                 throw new SeqNetworkError(
                     endpoint.pathname,
                     "Request cancelled",
+                    "cancelled",
+                    httpStatus,
                 );
             }
 
@@ -357,10 +376,17 @@ export class SeqClient {
                 throw new SeqNetworkError(
                     endpoint.pathname,
                     "Request timed out",
+                    "timeout",
+                    httpStatus,
                 );
             }
 
-            throw new SeqNetworkError(endpoint.pathname, error);
+            throw new SeqNetworkError(
+                endpoint.pathname,
+                error,
+                "network",
+                httpStatus,
+            );
         } finally {
             clearTimeout(timer);
         }
@@ -396,6 +422,7 @@ export class SeqClient {
                         endpoint.pathname,
                         responseBytes,
                         this.maxResponseBytes,
+                        response.status,
                     );
                 }
 

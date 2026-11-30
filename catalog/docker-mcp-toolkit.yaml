@@ -44,7 +44,7 @@ tools:
       description: Return concise guidance that tells AI agents how to choose Seq MCP tools, recommended workflows, example calls, and safety limits.
       arguments: []
     - name: seq_connection_test
-      description: Check Seq reachability and health, and verify the API key has read access to diagnostics.
+      description: Check Seq reachability, health, and whether Seq authentication verifies the API key has diagnostics read access.
       arguments:
           - name: includeApiInfo
             type: boolean
@@ -113,7 +113,7 @@ tools:
             optional: true
           - name: count
             type: integer
-            desc: Maximum SQL rows returned to the client, from 1 to 500. Default 100.
+            desc: Maximum SQL rows returned to the client across all time slices and series, from 1 to 500. Default 100.
             optional: true
           - name: usePost
             type: boolean
@@ -135,7 +135,7 @@ tools:
       description: List shared and personal Seq alerts visible to the configured API key.
       arguments: []
     - name: seq_starter_events_stream
-      description: Poll the bounded Seq events stream endpoint for recent/new events with optional filter and signal scope.
+      description: Collect up to 100 new Seq events over WebSocket with optional filter and signal scope.
       arguments:
           - name: filter
             type: string
@@ -147,7 +147,7 @@ tools:
             optional: true
           - name: wait
             type: integer
-            desc: Long-poll wait seconds, from 0 to 30. Default 5.
+            desc: Seconds to collect events after connecting, from 0 to 30. Zero only checks the connection. Default 5.
             optional: true
           - name: render
             type: boolean

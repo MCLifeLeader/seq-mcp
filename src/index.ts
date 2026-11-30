@@ -3,8 +3,16 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import process from "node:process";
 import { z } from "zod";
 import { loadConfig, type ServerConfig } from "./config.js";
+import { runConnectionTest } from "./connection-probe.js";
+import {
+    DEFAULT_STREAM_WAIT_SECONDS,
+    MAX_STREAM_EVENTS,
+    MAX_STREAM_WAIT_SECONDS,
+    readEventStream,
+} from "./event-stream.js";
 import { formatJson, paginateJsonEntries } from "./format.js";
 import { IdleLifetime, loadIdleTimeoutMs } from "./idle-lifetime.js";
+import { limitQueryResult } from "./query-result.js";
 import { resolveQueryWindow } from "./query-window.js";
 import {
     encodeSeqPathSegment,
@@ -55,6 +63,7 @@ const MAX_STRING_VALUE_LENGTH = 2_048;
 const MAX_ROUTE_TEMPLATE_LENGTH = 256;
 const MAX_RESOLVED_PATH_LENGTH = 4_096;
 const MAX_DISCOVERED_LINKS = 1_000;
+const EVENT_STREAM_PATH = "api/events/stream";
 const READ_ONLY_POST_ROUTES = new Set([
     "api/data",
     "api/events/scan",
@@ -73,6 +82,27 @@ interface ToolResult {
 }
 
 const constrainedStringSchema = z.string().min(1).max(MAX_STRING_VALUE_LENGTH);
+const eventStreamInputSchema = z.strictObject({
+    filter: constrainedStringSchema
+        .optional()
+        .describe("Optional Seq filter expression for streamed events."),
+    signal: constrainedStringSchema
+        .optional()
+        .describe("Optional Seq signal id/name to scope streamed events."),
+    wait: z
+        .number()
+        .int()
+        .min(0)
+        .max(MAX_STREAM_WAIT_SECONDS)
+        .default(DEFAULT_STREAM_WAIT_SECONDS)
+        .describe(
+            `Seconds to collect events after connecting, from 0 to ${MAX_STREAM_WAIT_SECONDS}. Zero only checks the connection. Default ${DEFAULT_STREAM_WAIT_SECONDS}.`,
+        ),
+    render: z
+        .boolean()
+        .default(false)
+        .describe("When true, ask Seq to include rendered event messages."),
+});
 const stringRecordSchema = z
     .record(z.string().min(1).max(100), constrainedStringSchema)
     .optional();
@@ -829,7 +859,7 @@ server.tool(
             .optional()
             .default(100)
             .describe(
-                "Maximum SQL rows returned to the client, from 1 to 500. Default 100.",
+                "Maximum SQL rows returned to the client across all time slices and series, from 1 to 500. Default 100.",
             ),
         usePost: z
             .boolean()
@@ -865,25 +895,11 @@ server.tool(
                             signal: signalId,
                             rangeStartUtc: range.fromDateUtc,
                             rangeEndUtc: range.toDateUtc,
-                            count: String(count),
                         },
                         body: usePost ? {} : undefined,
                     },
                 );
-                if (
-                    response !== null &&
-                    typeof response === "object" &&
-                    "Rows" in response &&
-                    Array.isArray(response.Rows) &&
-                    response.Rows.length > count
-                ) {
-                    return {
-                        ...response,
-                        Rows: response.Rows.slice(0, count),
-                        RowsTruncated: true,
-                    };
-                }
-                return response;
+                return limitQueryResult(response, count);
             },
             route?.permission,
         );
@@ -953,44 +969,14 @@ server.tool(
 
 server.tool(
     "seq_starter_events_stream",
-    "Poll the bounded Seq events stream endpoint for recent/new events with optional filter and signal scope.",
-    {
-        filter: constrainedStringSchema
-            .optional()
-            .describe("Optional Seq filter expression for streamed events."),
-        signal: constrainedStringSchema
-            .optional()
-            .describe("Optional Seq signal id/name to scope streamed events."),
-        wait: z
-            .number()
-            .int()
-            .min(0)
-            .max(30)
-            .optional()
-            .default(5)
-            .describe("Long-poll wait seconds, from 0 to 30. Default 5."),
-        render: z
-            .boolean()
-            .optional()
-            .default(false)
-            .describe("When true, ask Seq to include rendered event messages."),
-    },
-    async ({ filter, signal, wait, render }, { signal: requestSignal }) => {
-        const route = findCatalogEntry("GET", "api/events/stream");
-        return withGracefulErrors(
+    `Collect up to ${MAX_STREAM_EVENTS} new Seq events over WebSocket with optional filter and signal scope.`,
+    eventStreamInputSchema.shape,
+    async (options, { signal }) =>
+        withGracefulErrors(
             "seq_starter_events_stream",
-            async () =>
-                callCatalogRoute("GET", "api/events/stream", requestSignal, {
-                    query: {
-                        filter,
-                        signal,
-                        wait: String(wait),
-                        render: String(render),
-                    },
-                }),
-            route?.permission,
-        );
-    },
+            () => readEventStream(getConfig(), options, signal),
+            findCatalogEntry("GET", EVENT_STREAM_PATH)?.permission,
+        ),
 );
 
 server.tool(
@@ -1010,7 +996,7 @@ server.tool(
 
 server.tool(
     "seq_connection_test",
-    "Check Seq reachability and health, and verify the API key has read access to diagnostics.",
+    "Check Seq reachability, health, and whether Seq authentication verifies the API key has diagnostics read access.",
     {
         includeApiInfo: z
             .boolean()
@@ -1019,53 +1005,12 @@ server.tool(
             .describe("When true, also fetch the Seq API root document."),
     },
     async ({ includeApiInfo }, { signal }) => {
-        const client = getSeqClient();
-        const authPath = "api/diagnostics/status";
-        const [health, auth, api] = await Promise.allSettled([
-            client.getHealth(signal),
-            client.request({ method: "GET", path: authPath, signal }),
-            includeApiInfo
-                ? client.request({ method: "GET", path: "", signal })
-                : Promise.resolve(undefined),
-        ]);
-
-        const httpStatus = (probe: PromiseSettledResult<unknown>) =>
-            probe.status === "rejected" && probe.reason instanceof SeqHttpError
-                ? probe.reason.status
-                : undefined;
-        const valueOrUnavailable = (probe: PromiseSettledResult<unknown>) =>
-            probe.status === "fulfilled"
-                ? probe.value
-                : { available: false, httpStatus: httpStatus(probe) };
-        const authStatus = httpStatus(auth);
-        const probes = includeApiInfo ? [health, auth, api] : [health, auth];
-        const result = {
-            seqApiBase: client.getApiBaseUrl(),
-            seqHealthUrl: client.getHealthUrl(),
-            reachable: probes.some(
-                (probe) =>
-                    probe.status === "fulfilled" ||
-                    httpStatus(probe) !== undefined,
-            ),
-            health: valueOrUnavailable(health),
-            authentication: {
-                endpoint: authPath,
-                status:
-                    auth.status === "fulfilled"
-                        ? "verified"
-                        : authStatus === 401
-                          ? "rejected"
-                          : authStatus === 403
-                            ? "insufficient_permissions"
-                            : "unverified",
-                httpStatus: authStatus,
-            },
-            ...(includeApiInfo ? { api: valueOrUnavailable(api) } : {}),
-        };
-        return okResult(
-            result,
-            probes.some((probe) => probe.status === "rejected"),
+        const { result, isError } = await runConnectionTest(
+            getSeqClient(),
+            includeApiInfo,
+            signal,
         );
+        return okResult(result, isError);
     },
 );
 
@@ -1234,14 +1179,17 @@ async function invokeCatalogEntry(
     ensureRecordWithinLimit("pathParams", pathParams, MAX_PATH_PARAM_ENTRIES);
     ensureRecordWithinLimit("query", query, MAX_QUERY_ENTRIES);
     const resolvedPath = resolvePathTemplate(entry.path, pathParams);
-    const response = await getSeqClient().request({
-        method: entry.method,
-        path: resolvedPath,
-        query,
-        body,
-        contentType,
-        signal,
-    });
+    const response =
+        entry.path === EVENT_STREAM_PATH && entry.method === "GET"
+            ? await readCatalogEventStream(query, body, contentType, signal)
+            : await getSeqClient().request({
+                  method: entry.method,
+                  path: resolvedPath,
+                  query,
+                  body,
+                  contentType,
+                  signal,
+              });
 
     return {
         route: entry.path,
@@ -1250,6 +1198,38 @@ async function invokeCatalogEntry(
         permission: entry.permission,
         response,
     };
+}
+
+function readCatalogEventStream(
+    query: Record<string, string> = {},
+    body: unknown,
+    contentType: string | undefined,
+    signal: AbortSignal,
+) {
+    if (body !== undefined || contentType !== undefined) {
+        throw new SeqRequestValidationError(
+            EVENT_STREAM_PATH,
+            "The event stream does not accept a body or content type.",
+        );
+    }
+    const { wait, render, ...options } = query;
+    const parsed = eventStreamInputSchema.safeParse({
+        ...options,
+        wait:
+            wait === undefined
+                ? undefined
+                : /^\d+$/.test(wait)
+                  ? Number(wait)
+                  : NaN,
+        render: render === "true" ? true : render === "false" ? false : render,
+    });
+    if (!parsed.success) {
+        throw new SeqRequestValidationError(
+            EVENT_STREAM_PATH,
+            `Use filter, signal, wait (0–${MAX_STREAM_WAIT_SECONDS} seconds), and render (true/false) as the event stream query options.`,
+        );
+    }
+    return readEventStream(getConfig(), parsed.data, signal);
 }
 
 function registerCatalogAliases(allowMutations: boolean): void {

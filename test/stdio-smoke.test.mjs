@@ -7,6 +7,7 @@ import { spawn } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js";
+import { WebSocketServer } from "ws";
 
 function waitForEvent(emitter, event, timeoutMessage, timeoutMs = 5_000) {
     return new Promise((resolve, reject) => {
@@ -173,7 +174,8 @@ async function startFakeSeqServer() {
         const isPublicProbe =
             url.pathname === "/health" ||
             url.pathname === "/api" ||
-            url.pathname === "/api/";
+            url.pathname === "/api/" ||
+            url.pathname === "/api/settings/setting-isauthenticationenabled";
         if (
             !isPublicProbe &&
             request.headers["x-seq-apikey"] !== "test-api-key"
@@ -226,6 +228,17 @@ async function startFakeSeqServer() {
             response.end(
                 JSON.stringify({
                     StatusMessages: [],
+                }),
+            );
+            return;
+        }
+
+        if (url.pathname === "/api/settings/setting-isauthenticationenabled") {
+            response.writeHead(200, { "Content-Type": "application/json" });
+            response.end(
+                JSON.stringify({
+                    Name: "IsAuthenticationEnabled",
+                    Value: true,
                 }),
             );
             return;
@@ -467,6 +480,8 @@ test("stdio MCP server initializes and answers seq_connection_test", async () =>
                 assert.deepEqual(payload.authentication, {
                     endpoint: "api/diagnostics/status",
                     status: "verified",
+                    enabled: true,
+                    readAccess: "allowed",
                 });
                 assert.equal(payload.api.Product, "Seq");
                 assert.equal(getStderr(), "");
@@ -504,11 +519,17 @@ test("seq_connection_test separates reachability from rejected authentication", 
                     AppsResources: "api/apps/resources",
                     SettingsResources: "api/settings/resources",
                 });
-                assert.deepEqual(payload.authentication, {
-                    endpoint: "api/diagnostics/status",
-                    status: "rejected",
-                    httpStatus: 401,
-                });
+                assert.equal(
+                    payload.authentication.endpoint,
+                    "api/diagnostics/status",
+                );
+                assert.equal(payload.authentication.status, "rejected");
+                assert.equal(payload.authentication.httpStatus, 401);
+                assert.equal(payload.authentication.readAccess, "denied");
+                assert.match(
+                    payload.authentication.remediation.join(" "),
+                    /SEQ_API_KEY/,
+                );
                 assert(
                     fakeSeq.requests.some(
                         (request) =>
@@ -1325,7 +1346,6 @@ test("seq_starter_data_query sends q as a query parameter for POST", async () =>
                     signal: "signal-test",
                     rangeStartUtc: "2026-01-01T00:00:00.000Z",
                     rangeEndUtc: "2026-01-01T01:00:00.000Z",
-                    count: "10",
                 });
                 assert.deepEqual(payload.body, {});
                 assert.equal(payload.Rows.length, 10);
@@ -1336,6 +1356,83 @@ test("seq_starter_data_query sends q as a query parameter for POST", async () =>
         );
     } finally {
         await fakeSeq.close();
+    }
+});
+
+test("starter, generic invoker and route alias collect Seq events over WebSocket", async () => {
+    const upstream = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await once(upstream, "listening");
+    const address = upstream.address();
+    assert.equal(typeof address, "object");
+    const event = { Id: "event-1", RenderedMessage: "Fixture event" };
+    const upgrades = [];
+    upstream.on("connection", (peer, request) => {
+        upgrades.push(request);
+        peer.send(JSON.stringify(event));
+        peer.close(1000);
+    });
+
+    const options = { signal: "signal-test", wait: "1", render: "true" };
+    try {
+        await withClient(
+            {
+                SEQ_URL: `http://127.0.0.1:${address.port}/seq/api`,
+                SEQ_API_KEY: "test-api-key",
+            },
+            async (client) => {
+                const requests = [
+                    {
+                        name: "seq_starter_events_stream",
+                        arguments: {
+                            signal: options.signal,
+                            wait: 1,
+                            render: true,
+                        },
+                    },
+                    {
+                        name: "seq_api_request",
+                        arguments: {
+                            method: "GET",
+                            path: "api/events/stream",
+                            query: options,
+                        },
+                    },
+                    {
+                        name: "seq_get_api_events_stream",
+                        arguments: { query: options },
+                    },
+                ];
+                for (const [index, request] of requests.entries()) {
+                    const response = await client.callTool(request);
+                    const payload = JSON.parse(response.content[0].text);
+                    assert.equal(
+                        response.isError,
+                        undefined,
+                        response.content[0].text,
+                    );
+                    assert.deepEqual(
+                        (index === 0 ? payload : payload.response).events,
+                        [event],
+                    );
+                }
+                const invalid = await client.callTool({
+                    name: "seq_get_api_events_stream",
+                    arguments: { query: { wait: "31" } },
+                });
+                assert.equal(invalid.isError, true);
+            },
+        );
+        assert.equal(upgrades.length, 3);
+        for (const request of upgrades) {
+            const url = new URL(request.url, "http://127.0.0.1");
+            assert.equal(url.pathname, "/seq/api/events/stream");
+            assert.equal(url.searchParams.get("signal"), "signal-test");
+            assert.match(url.searchParams.get("render"), /^true$/i);
+            assert.equal(request.headers["x-seq-apikey"], "test-api-key");
+        }
+    } finally {
+        for (const peer of upstream.clients) peer.terminate();
+        await new Promise((resolve) => upstream.close(resolve));
     }
 });
 

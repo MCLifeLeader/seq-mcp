@@ -8,7 +8,6 @@ services:
                 IMAGE_VERSION: ${MCP_IMAGE_TAG:-dev}
         tty: false
         environment:
-            MCP_IDLE_TIMEOUT_MS: ${MCP_IDLE_TIMEOUT_MS:-900000}
             SEQ_TIMEOUT_MS: ${SEQ_TIMEOUT_MS:-30000}
             SEQ_MAX_REQUEST_BYTES: ${SEQ_MAX_REQUEST_BYTES:-262144}
             SEQ_MAX_RESPONSE_BYTES: ${SEQ_MAX_RESPONSE_BYTES:-1048576}

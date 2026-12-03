@@ -45,13 +45,6 @@ For a raw request body, pass a string as `body` and set `contentType` to the
 non-JSON media type required by the route. The default `application/json`
 serializes the string as a JSON value.
 
-## Server lifetime
-
-| Tool                    | Arguments | Use and behavior                                                              |
-| ----------------------- | --------- | ----------------------------------------------------------------------------- |
-| `seq_server_ttl`        | None      | Read the configured idle timeout and remaining lifetime without extending it. |
-| `seq_server_keep_alive` | None      | Reset the idle timer without making a request to Seq.                         |
-
 ## Reliable query workflow
 
 1. If the target or credentials are uncertain, call `seq_connection_test`.

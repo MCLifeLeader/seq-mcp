@@ -11,8 +11,6 @@ secrets:
 env:
     - name: SEQ_URL
       value: "{{seq-otlp.url}}"
-    - name: MCP_IDLE_TIMEOUT_MS
-      value: "{{seq-otlp.idle_timeout_ms}}"
     - name: SEQ_ALLOW_MUTATIONS
       value: "{{seq-otlp.allow_mutations}}"
 config:
@@ -21,11 +19,6 @@ config:
       properties:
           url:
               type: string
-          idle_timeout_ms:
-              type: integer
-              default: 900000
-              minimum: 1
-              maximum: 2147483647
           allow_mutations:
               type: boolean
               default: false
@@ -34,12 +27,6 @@ config:
           - url
       type: object
 tools:
-    - name: seq_server_ttl
-      description: Check how long the MCP server can remain idle before shutdown. Returns idleTimeoutMs and remainingMs without resetting the timer.
-      arguments: []
-    - name: seq_server_keep_alive
-      description: Extend the MCP server idle lifetime without contacting Seq. Resets the timer to the configured timeout and returns idleTimeoutMs and remainingMs.
-      arguments: []
     - name: seq_agent_guide
       description: Start here for Seq MCP tool selection, example calls, query limits, and response handling. Returns guidance without contacting Seq.
       arguments: []

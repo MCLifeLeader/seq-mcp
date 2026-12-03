@@ -11,7 +11,6 @@ import {
     readEventStream,
 } from "./event-stream.js";
 import { formatJson, paginateJsonEntries } from "./format.js";
-import { IdleLifetime, loadIdleTimeoutMs } from "./idle-lifetime.js";
 import { limitQueryResult } from "./query-result.js";
 import { resolveQueryWindow } from "./query-window.js";
 import {
@@ -48,24 +47,6 @@ const server = new McpServer(
 );
 
 let shutdownPromise: Promise<void> | undefined;
-let idleLifetime: IdleLifetime | undefined;
-
-server.tool(
-    "seq_server_ttl",
-    "Check how long the MCP server can remain idle before shutdown. Returns idleTimeoutMs and remainingMs without resetting the timer.",
-    {},
-    async () => okResult(idleLifetime!.status()),
-);
-
-server.tool(
-    "seq_server_keep_alive",
-    "Extend the MCP server idle lifetime without contacting Seq. Resets the timer to the configured timeout and returns idleTimeoutMs and remainingMs.",
-    {},
-    async () => {
-        idleLifetime!.reset();
-        return okResult(idleLifetime!.status());
-    },
-);
 
 const MAX_QUERY_ENTRIES = 25;
 const MAX_PATH_PARAM_ENTRIES = 10;
@@ -650,8 +631,6 @@ const AGENT_GUIDE = Object.freeze({
         "Use seq_api_request only with enabled routes and explicit method/path/pathParams/query/body values.",
     ],
     toolSelection: {
-        serverLifetime:
-            "seq_server_ttl reports remaining idle lifetime without extending it; seq_server_keep_alive resets it without contacting Seq. The default idle timeout is 15 minutes.",
         troubleshooting:
             "seq_connection_test, then seq_starter_overview, then seq_starter_events_search.",
         eventSearch:
@@ -1283,40 +1262,12 @@ function registerCatalogAliases(allowMutations: boolean): void {
 async function start(): Promise<void> {
     registerCatalogAliases(getConfig().seqAllowMutations);
     getSeqClient();
-    idleLifetime = new IdleLifetime(loadIdleTimeoutMs(), () => {
-        process.stderr.write(
-            "mcp-seq-otlp idle timeout reached; shutting down.\n",
-        );
-        // Exit after transport cleanup even if an outstanding Seq request holds a socket.
-        void shutdown()
-            .then(() => process.exit(0))
-            .catch((error: unknown) => {
-                writeFatalError("mcp-seq-otlp shutdown error", error, () =>
-                    process.exit(1),
-                );
-            });
-    });
-    const transport = new StdioServerTransport();
-    // The SDK preserves this callback when it installs its protocol handler.
-    transport.onmessage = (message) => {
-        if (
-            "id" in message &&
-            "method" in message &&
-            !(
-                message.method === "tools/call" &&
-                message.params?.name === "seq_server_ttl"
-            )
-        ) {
-            idleLifetime?.reset();
-        }
-    };
-    await server.connect(transport);
+    await server.connect(new StdioServerTransport());
 }
 
 async function shutdown(exitCode = 0): Promise<void> {
     if (!shutdownPromise) {
         shutdownPromise = (async () => {
-            idleLifetime?.stop();
             await server.close();
             process.stdin.pause();
             process.stdin.destroy();

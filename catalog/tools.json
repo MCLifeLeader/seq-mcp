@@ -1,21 +1,5 @@
 [
   {
-    "name": "seq_server_ttl",
-    "description": "Check how long the MCP server can remain idle before shutdown. Returns idleTimeoutMs and remainingMs without resetting the timer.",
-    "inputSchema": {
-      "type": "object",
-      "properties": {}
-    }
-  },
-  {
-    "name": "seq_server_keep_alive",
-    "description": "Extend the MCP server idle lifetime without contacting Seq. Resets the timer to the configured timeout and returns idleTimeoutMs and remainingMs.",
-    "inputSchema": {
-      "type": "object",
-      "properties": {}
-    }
-  },
-  {
     "name": "seq_agent_guide",
     "description": "Start here for Seq MCP tool selection, example calls, query limits, and response handling. Returns guidance without contacting Seq.",
     "inputSchema": {

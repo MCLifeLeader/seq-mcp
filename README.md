@@ -58,8 +58,6 @@ Required configuration:
 - `seq_api_catalog`: lists official Seq routes, permissions, and whether each route is enabled. Pass `nextOffset` as `offset` to retrieve the next page.
 - `seq_api_live_links`: discovers live `name -> route` links from your Seq instance.
 - `seq_api_request`: generic verb/path invoker for official cataloged Seq API routes.
-- `seq_server_ttl`: report remaining idle lifetime without resetting the timer.
-- `seq_server_keep_alive`: reset the idle timer without contacting Seq.
 - `seq_<verb>_<route>`: auto-generated tool per official route+verb (from docs).
 
 Scope note:
@@ -232,6 +230,8 @@ Compose run behavior:
 - Scripts check image availability through compose service metadata and auto-build if the selected tag is not available.
 - By default, no container name is specified, so Docker auto-generates a random name.
 - You can override container name with `-ContainerName` (PowerShell) or `--container-name` (Bash).
+  Use a unique name for each concurrent session or let Compose generate one.
+  Docker rejects a name already in use. Close the owning session before reusing it.
 - For security, prefer setting `SEQ_API_KEY` via environment variables or `.env` instead of CLI args.
 
 Or use helper scripts:
@@ -326,7 +326,6 @@ The container startup contract requires both variables to be present:
 
 Optional stability controls:
 
-- `MCP_IDLE_TIMEOUT_MS`: idle lifetime in milliseconds, default `900000` (15 minutes), bounded to `1-2147483647`.
 - `SEQ_TIMEOUT_MS`: HTTP request and WebSocket handshake timeout in milliseconds, default `30000`, bounded to `1000-120000`.
 - `SEQ_MAX_REQUEST_BYTES`: max outbound request body size, default `262144`.
 - `SEQ_MAX_RESPONSE_BYTES`: max inbound response size, default `1048576`.
@@ -336,20 +335,11 @@ If either is missing, the container exits immediately with a clear startup error
 
 ### Container lifecycle
 
-The server automatically stops after 15 minutes without an MCP request. Set
-`MCP_IDLE_TIMEOUT_MS` to configure this interval. The timer starts at server
-startup. Every MCP request resets it, including discovery, ping, and failed tool
-calls, except `seq_server_ttl`. Protocol notifications and outgoing responses do
-not reset it. Expiry closes the transport and exits successfully, even if stdin
-is still open or a Seq request is outstanding; outstanding calls may be interrupted.
-
-- `seq_server_ttl` returns `{ idleTimeoutMs, remainingMs }` without resetting the timer.
-- `seq_server_keep_alive` resets the timer and returns the same fields, without contacting Seq.
-
-This is a stdio MCP server; these endpoints are MCP tools. The server also exits
-when stdin reaches EOF and handles `SIGTERM`/`SIGINT` as graceful shutdown
-requests. The launcher must use `--rm` so Docker or Podman removes the container after
-the server process exits:
+The stdio server stays available while the client keeps stdin open, including
+between requests. When the client closes stdin, the server cancels outstanding
+Seq requests and shuts down. It also handles `SIGTERM` and `SIGINT` as graceful
+shutdown requests. Use `--rm` so Docker or Podman removes the container when the
+server process exits:
 
 ```bash
 docker run --rm -i \
@@ -374,8 +364,7 @@ container does not mount the Docker socket and cannot safely delete itself.
 If an instance lingers:
 
 - `running` with `OpenStdin=true`: the launcher still owns an open stdin stream.
-  The server exits when the idle timer expires; MCP requests such as periodic
-  pings reset that timer. Close stdin or stop the container for immediate shutdown.
+  Close the owning client or stop the container to shut down the server.
 - `exited`: the launcher omitted `--rm` and must remove the stopped container.
 
 The Docker MCP Gateway normally supplies `--rm -i --init` for catalog-based
@@ -408,7 +397,9 @@ args = ["run", "--rm", "-i", "-e", "SEQ_URL=http://host.docker.internal:10150", 
 env_vars = ["SEQ_API_KEY"]
 ```
 
-Use `/mcp` in the Codex terminal UI to see the active server.
+The server stays available while Codex keeps its stdio connection open and shuts
+down when Codex closes stdin. Use `/mcp` in the Codex terminal UI to see the active
+server.
 
 ### VS Code
 

@@ -230,6 +230,8 @@ Compose run behavior:
 - Scripts check image availability through compose service metadata and auto-build if the selected tag is not available.
 - By default, no container name is specified, so Docker auto-generates a random name.
 - You can override container name with `-ContainerName` (PowerShell) or `--container-name` (Bash).
+  Use a unique name for each concurrent session or let Compose generate one.
+  Docker rejects a name already in use. Close the owning session before reusing it.
 - For security, prefer setting `SEQ_API_KEY` via environment variables or `.env` instead of CLI args.
 
 Or use helper scripts:

@@ -17,6 +17,8 @@ on:
             - "docker/**"
             - "scripts/build-image.sh"
             - "scripts/build-image.ps1"
+            - "scripts/run-mcp-compose.sh"
+            - "scripts/run-mcp-compose.ps1"
             - "scripts/update-catalog-manifests.ps1"
             - "scripts/validate-compose-config.mjs"
             - "src/**"
@@ -39,6 +41,8 @@ on:
             - "docker/**"
             - "scripts/build-image.sh"
             - "scripts/build-image.ps1"
+            - "scripts/run-mcp-compose.sh"
+            - "scripts/run-mcp-compose.ps1"
             - "scripts/update-catalog-manifests.ps1"
             - "scripts/validate-compose-config.mjs"
             - "src/**"
@@ -137,10 +141,9 @@ jobs:
 
                   eof_name="seq-mcp-eof-check"
                   signal_name="seq-mcp-signal-check"
-                  idle_name="seq-mcp-idle-check"
 
                   cleanup() {
-                    docker rm -f "$eof_name" "$signal_name" "$idle_name" >/dev/null 2>&1 || true
+                    docker rm -f "$eof_name" "$signal_name" >/dev/null 2>&1 || true
                   }
                   trap cleanup EXIT
 
@@ -185,19 +188,7 @@ jobs:
 
                   echo "✓ EOF cleanup and graceful SIGTERM validated"
 
-                  # Pass the retired setting to catch a regression without waiting 15 minutes.
-                  docker run -d -i --name "$idle_name" \
-                    -e SEQ_URL=http://example.com \
-                    -e SEQ_API_KEY=ci-test-key \
-                    -e MCP_IDLE_TIMEOUT_MS=3000 \
-                    mcp/seq-otlp:latest >/dev/null
-
-                  sleep 5
-                  running="$(docker inspect --format '{{.State.Running}}' "$idle_name")"
-                  if [ "$running" != "true" ]; then
-                    echo "Container exited while stdin remained open"
-                    docker logs "$idle_name"
-                    exit 1
-                  fi
-
-                  echo "✓ Idle container stayed running with stdin open"
+            - name: Query Seq through the container after idle
+              env:
+                  SEQ_MCP_TEST_DOCKER_IMAGE: mcp/seq-otlp:latest
+              run: node --test --test-name-pattern="query Seq after" test/stdio-lifecycle.test.mjs

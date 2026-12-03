@@ -84,40 +84,6 @@ MCP_IMAGE_TAG=
 "@ | Set-Content -Path $Path -Encoding utf8
 }
 
-function Remove-ExistingComposeServiceContainers([string]$ComposeFilePath, [string]$ServiceName) {
-    $containerIds = docker compose -f $ComposeFilePath ps -q $ServiceName 2>$null
-    if ($LASTEXITCODE -ne 0) {
-        return
-    }
-
-    if (-not $containerIds) {
-        return
-    }
-
-    Write-Host "Stopping existing containers for compose service '$ServiceName': $($containerIds -join ' ')"
-    docker rm -f $containerIds | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to stop existing containers for compose service '$ServiceName'."
-    }
-}
-
-function Remove-ContainerByNameIfPresent([string]$Name) {
-    if (-not $Name) {
-        return
-    }
-
-    $containerId = docker ps -aq --filter "name=^/$Name$" 2>$null
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($containerId)) {
-        return
-    }
-
-    Write-Host "Stopping existing container '$Name' ($containerId)"
-    docker rm -f $containerId | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to stop existing container '$Name'."
-    }
-}
-
 function Get-FileHashValue([string]$Path) {
     if (-not (Test-Path -Path $Path -PathType Leaf)) {
         return ""
@@ -182,8 +148,6 @@ if ($LASTEXITCODE -eq 0) {
 }
 $imageExists = -not [string]::IsNullOrWhiteSpace($imageId)
 
-Remove-ExistingComposeServiceContainers $ComposeFile "seq-otlp-mcp"
-
 if ($Build.IsPresent -or -not $imageExists -or $toolkitManifestChanged) {
     docker compose -f $ComposeFile build seq-otlp-mcp
     if ($LASTEXITCODE -ne 0) {
@@ -193,9 +157,10 @@ if ($Build.IsPresent -or -not $imageExists -or $toolkitManifestChanged) {
 
 Write-Host "Starting MCP server over stdio using docker compose..."
 if ($ContainerName) {
-    Remove-ContainerByNameIfPresent $ContainerName
     docker compose -f $ComposeFile run --rm -i --name $ContainerName seq-otlp-mcp
 }
 else {
     docker compose -f $ComposeFile run --rm -i seq-otlp-mcp
 }
+
+exit $LASTEXITCODE

@@ -9,6 +9,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js";
 
 test("an initialized stdio server can query Seq after its client has been idle", async () => {
+    const dockerImage = process.env.SEQ_MCP_TEST_DOCKER_IMAGE;
     const event = { Id: "after-idle", MessageTemplate: "Seq is reachable" };
     const fakeSeq = http.createServer((request, response) => {
         const path = new URL(request.url, "http://127.0.0.1").pathname;
@@ -19,29 +20,52 @@ test("an initialized stdio server can query Seq after its client has been idle",
         response.writeHead(200, { "Content-Type": "application/json" });
         response.end(JSON.stringify(event));
     });
-    fakeSeq.listen(0, "127.0.0.1");
+    fakeSeq.listen(0, dockerImage ? "0.0.0.0" : "127.0.0.1");
     await once(fakeSeq, "listening");
     const address = fakeSeq.address();
     assert(address && typeof address === "object");
-    const transport = new StdioClientTransport({
-        command: process.execPath,
-        args: ["dist/index.js"],
-        env: {
-            ...process.env,
-            SEQ_URL: `http://127.0.0.1:${address.port}`,
-            SEQ_API_KEY: "test",
-            MCP_IDLE_TIMEOUT_MS: "200",
-        },
-    });
+    // Pass the retired setting to catch a regression without a 15-minute wait.
+    const idleTimeoutMs = "2000";
+    const transport = new StdioClientTransport(
+        dockerImage
+            ? {
+                  command: "docker",
+                  args: [
+                      "run",
+                      "--rm",
+                      "-i",
+                      "--add-host",
+                      "host.docker.internal:host-gateway",
+                      "-e",
+                      `SEQ_URL=http://host.docker.internal:${address.port}`,
+                      "-e",
+                      "SEQ_API_KEY=test",
+                      "-e",
+                      `MCP_IDLE_TIMEOUT_MS=${idleTimeoutMs}`,
+                      dockerImage,
+                  ],
+              }
+            : {
+                  command: process.execPath,
+                  args: ["dist/index.js"],
+                  env: {
+                      ...process.env,
+                      SEQ_URL: `http://127.0.0.1:${address.port}`,
+                      SEQ_API_KEY: "test",
+                      MCP_IDLE_TIMEOUT_MS: idleTimeoutMs,
+                  },
+              },
+    );
     const client = new Client({ name: "stdio-lifecycle-test", version: "1" });
     try {
         await client.connect(transport);
         // Leave stdin open longer than the former timeout without sending requests.
-        await delay(500);
-        const result = await client.callTool({
-            name: "seq_starter_event_by_id",
-            arguments: { id: event.Id },
-        });
+        await delay(Number(idleTimeoutMs) + 250);
+        const result = await client.callTool(
+            { name: "seq_starter_event_by_id", arguments: { id: event.Id } },
+            undefined,
+            { timeout: 10000 },
+        );
         assert.notEqual(result.isError, true);
         assert.deepEqual(JSON.parse(result.content[0].text), event);
     } finally {
